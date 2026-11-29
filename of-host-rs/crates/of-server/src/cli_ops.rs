@@ -455,6 +455,61 @@ fn url_encode_q(s: &str) -> String {
     out
 }
 
+fn find_org_position(
+    config_dir: &Path,
+    default_org: &OrgConfig,
+    target_org: &str,
+    target_pos: &str,
+) -> Option<crate::relay::PositionSpec> {
+    let want = target_pos.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let resolved_org = if target_org == default_org.name {
+        Some(default_org.clone())
+    } else {
+        resolve_org(config_dir, Some(target_org)).ok()
+    };
+    let org_cfg = resolved_org?;
+    let p = org_cfg.path.as_ref()?;
+    let positions = crate::relay::load_positions_from_lock(&org_cfg.name, &expand_home(p));
+    positions
+        .iter()
+        .find(|s| s.name == want)
+        .or_else(|| positions.iter().find(|s| s.aliases.iter().any(|a| a == want)))
+        .cloned()
+}
+
+fn has_open_ask_to(conn: &Connection, org: &str, from_pos: &str, to_pos: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM view_asks WHERE org = ?1 AND position = ?2 AND to_ = ?3 AND state IN ('open', 'escalated', 'claimed') LIMIT 1",
+        params![org, from_pos, to_pos],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn eval_waiting_contact(
+    pos: &str,
+    target: &str,
+    last_out: Option<f64>,
+    last_in: Option<f64>,
+    has_open_ask: bool,
+) -> Result<()> {
+    if has_open_ask {
+        return Ok(());
+    }
+    match (last_out, last_in) {
+        (None, _) => bail!(
+            "cannot declare waiting on '{target}': no outbound message from '{pos}' to '{target}' (or open ask); run `of send {target} \"…\"` first so '{target}' is notified (or pass --force)"
+        ),
+        (Some(out_ts), Some(in_ts)) if in_ts > out_ts => bail!(
+            "cannot declare waiting on '{target}': '{target}' sent the latest message and you have not replied; run `of send {target} \"…\"` first so '{target}' knows you are waiting (or pass --force)"
+        ),
+        _ => Ok(()),
+    }
+}
+
 pub struct StatusArgs {
     pub state: String,
     pub on: Option<String>,
@@ -464,6 +519,7 @@ pub struct StatusArgs {
     pub done_task: Option<String>,
     pub reopen_task: Option<String>,
     pub org: Option<String>,
+    pub force: bool,
 }
 
 fn build_status_event_payload(
@@ -512,14 +568,51 @@ pub async fn cmd_status(args: StatusArgs) -> Result<()> {
     let pos = resolve_position(args.from.as_deref())?;
     let machine_id = load_machine_id(&state_dir);
     let server_url = resolve_server_url(&org, &config_dir)?;
-    let client = CoordHttpClient::new(server_url, config_dir, state_dir.clone(), machine_id.clone());
+    let client = CoordHttpClient::new(server_url, config_dir.clone(), state_dir.clone(), machine_id.clone());
 
-    let need_ro = !args.answered.is_empty() || args.done_task.is_some() || args.reopen_task.is_some();
+    let need_ro = !args.answered.is_empty()
+        || args.done_task.is_some()
+        || args.reopen_task.is_some()
+        || (args.state == "waiting" && args.on.is_some());
     let conn = if need_ro {
         open_ro_store(&state_dir)
     } else {
         None
     };
+
+    if args.state == "waiting" {
+        if let Some(raw_on) = args.on.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let (to_org, to_pos) = match raw_on.split_once(':') {
+                Some((o, p)) => (o, p),
+                None => (org.name.as_str(), raw_on),
+            };
+            check_org_recipient_active(&config_dir, &org, to_org, to_pos, args.force)?;
+            if !args.force && to_pos != pos {
+                if let Some(spec) = find_org_position(&config_dir, &org, to_org, to_pos) {
+                    if spec.runtime != "human" && !is_inactive_status(&spec.status) {
+                        let open_ask = conn
+                            .as_ref()
+                            .map(|c| has_open_ask_to(c, &org.name, &pos, &spec.name))
+                            .unwrap_or(false);
+                        if !open_ask {
+                            let from_addr = format!("{}:{}", org.name, pos);
+                            let to_addr = format!("{}:{}", to_org, spec.name);
+                            let path = format!(
+                                "/v1/messages/contact?from={}&to={}",
+                                url_encode_q(&from_addr),
+                                url_encode_q(&to_addr)
+                            );
+                            if let Ok((200, resp)) = client.authed("GET", &path, None, 10).await {
+                                let last_out = resp.get("last_out").and_then(|v| v.as_f64());
+                                let last_in = resp.get("last_in").and_then(|v| v.as_f64());
+                                eval_waiting_contact(&pos, &spec.name, last_out, last_in, false)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut events = Vec::new();
     let mut closed_n = 0usize;
@@ -1781,5 +1874,27 @@ mod tests {
 
         assert!(check_recipient_active(&positions, "runner_coord", true).is_ok());
         assert!(check_recipient_active(&positions, "old_owner", true).is_ok());
+    }
+
+    #[test]
+    fn eval_waiting_contact_catches_silent_and_unreplied_waits() {
+        // No outbound message and no open ask -> refused
+        let err_none = eval_waiting_contact("obs_keeper", "org_keeper", None, Some(100.0), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err_none.contains("of send org_keeper"));
+
+        // Peer sent a newer message than our last outbound message -> refused
+        let err_unreplied =
+            eval_waiting_contact("obs_keeper", "org_keeper", Some(90.0), Some(100.0), false)
+                .unwrap_err()
+                .to_string();
+        assert!(err_unreplied.contains("have not replied"));
+
+        // We sent the latest message -> allowed
+        assert!(eval_waiting_contact("obs_keeper", "org_keeper", Some(120.0), Some(100.0), false).is_ok());
+        assert!(eval_waiting_contact("obs_keeper", "org_keeper", Some(120.0), None, false).is_ok());
+        // Open ask to the peer -> allowed
+        assert!(eval_waiting_contact("obs_keeper", "org_keeper", None, Some(100.0), true).is_ok());
     }
 }

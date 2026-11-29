@@ -534,6 +534,7 @@ pub fn build_coord_router(state: Arc<CoordState>) -> Router {
         .route("/v1/presence", put(handle_put_presence).get(handle_get_presence))
         .route("/v1/messages", post(handle_post_messages).get(handle_poll_messages))
         .route("/v1/messages/queued", get(handle_queued_messages))
+        .route("/v1/messages/contact", get(handle_message_contact))
         .route("/v1/messages/sent", post(handle_sent_header))
         .route("/v1/messages/:msg_id/take", post(handle_take_message))
         .route("/v1/messages/:msg_id/ack", post(handle_ack_message))
@@ -2149,6 +2150,66 @@ async fn handle_ack_message(
         Ok(Err(e)) => e,
         Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
     }
+}
+
+#[derive(Deserialize)]
+struct ContactQuery {
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    to: String,
+}
+
+async fn handle_message_contact(
+    State(st): State<Arc<CoordState>>,
+    headers: HeaderMap,
+    Query(q): Query<ContactQuery>,
+) -> (StatusCode, Json<Value>) {
+    let Some(m) = auth_machine(&st.db, &headers) else {
+        return problem(StatusCode::UNAUTHORIZED, "unauthorized", "missing or expired token");
+    };
+    let (from_org, from_pos) = match parse_address(&q.from) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let (to_org, to_pos) = match parse_address(&q.to) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    if !m.orgs.contains(&from_org) {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("machine {} is not authorized for organization {from_org}", m.machine_id),
+        );
+    }
+    let db = Arc::clone(&st.db);
+    let (last_out, last_in) = tokio::task::spawn_blocking(move || -> (Option<f64>, Option<f64>) {
+        let conn = db.lock().unwrap();
+        let out_ts: Option<f64> = conn
+            .query_row(
+                "SELECT MAX(created) FROM messages WHERE from_org = ?1 AND from_position = ?2 AND to_org = ?3 AND to_position = ?4",
+                params![from_org, from_pos, to_org, to_pos],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let in_ts: Option<f64> = conn
+            .query_row(
+                "SELECT MAX(created) FROM messages WHERE from_org = ?1 AND from_position = ?2 AND to_org = ?3 AND to_position = ?4",
+                params![to_org, to_pos, from_org, from_pos],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        (out_ts, in_ts)
+    })
+    .await
+    .unwrap_or((None, None));
+    (
+        StatusCode::OK,
+        Json(json!({ "last_out": last_out, "last_in": last_in })),
+    )
 }
 
 async fn handle_sent_header(

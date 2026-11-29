@@ -339,6 +339,9 @@ enum HotCliCmd {
         reopen_task: Option<String>,
         #[arg(long)]
         org: Option<String>,
+        /// Bypass waiting-on peer contact and inactive-recipient checks
+        #[arg(long)]
+        force: bool,
     },
     /// File a decision card with monotonic ref minted on the coordination server
     Ask {
@@ -1044,6 +1047,7 @@ async fn main() -> Result<()> {
                 done_task,
                 reopen_task,
                 org,
+                force,
             } => {
                 of_server::cli_ops::cmd_status(of_server::cli_ops::StatusArgs {
                     state,
@@ -1054,6 +1058,7 @@ async fn main() -> Result<()> {
                     done_task,
                     reopen_task,
                     org,
+                    force,
                 })
                 .await?
             }
