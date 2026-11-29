@@ -500,6 +500,162 @@ fn auth_machine(db: &Arc<Mutex<Connection>>, headers: &HeaderMap) -> Option<Mach
     })
 }
 
+fn extract_prefix_num(s: &str) -> Option<(String, i64)> {
+    let (p, num_s) = s.trim().rsplit_once('-')?;
+    if p.is_empty() {
+        return None;
+    }
+    let n = num_s.parse::<i64>().ok()?;
+    if n < 0 {
+        return None;
+    }
+    Some((p.to_string(), n))
+}
+
+fn migrate_server_db(conn: &Connection, state_dir: &Path) -> Result<()> {
+    // 1. Idempotent column migrations for legacy v1 server.db schemas.
+    let msg_cols: HashSet<String> = conn
+        .prepare("PRAGMA table_info(messages)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .collect();
+    if !msg_cols.contains("moved_from") {
+        conn.execute("ALTER TABLE messages ADD COLUMN moved_from TEXT", [])?;
+    }
+    if !msg_cols.contains("moved_by") {
+        conn.execute("ALTER TABLE messages ADD COLUMN moved_by TEXT", [])?;
+    }
+
+    // 2. Auto-seed card_seeds for legacy orgs already present in `coord` or `card_refs` that have no seed yet.
+    let existing_orgs: Vec<String> = conn
+        .prepare(
+            "SELECT DISTINCT org FROM coord WHERE org IS NOT NULL AND org != '' \
+             UNION \
+             SELECT DISTINCT org FROM card_refs WHERE org IS NOT NULL AND org != ''",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(|x| x.ok())
+        .collect();
+    if existing_orgs.is_empty() {
+        return Ok(());
+    }
+
+    // Load optional org-scoped ask-refs.json ({ "<org>": { "<PREFIX>": highest_num } }).
+    // Flat unscoped maps are intentionally NOT bled across unrelated orgs.
+    let mut scoped_floors: HashMap<String, HashMap<String, i64>> = HashMap::new();
+    if let Some(parent) = state_dir.parent() {
+        let refs_path = parent.join("ask-refs.json");
+        if let Ok(raw) = fs::read_to_string(&refs_path) {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+                for (org_k, org_v) in map {
+                    if let Some(inner) = org_v.as_object() {
+                        let entry = scoped_floors.entry(org_k).or_default();
+                        for (p, n_val) in inner {
+                            if let Some(n) = n_val.as_i64() {
+                                if !p.is_empty() && n >= 0 {
+                                    let cur = entry.entry(p.clone()).or_insert(0);
+                                    if n > *cur {
+                                        *cur = n;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ts = now_iso();
+    for org in existing_orgs {
+        let has_seed: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM card_seeds WHERE org = ?1",
+                params![org],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_seed > 0 {
+            continue;
+        }
+        // Scan existing ask events in `coord` for this org to find highest PREFIX-NUM refs.
+        let mut by_prefix: HashMap<String, i64> = HashMap::new();
+        if let Ok(mut st) = conn.prepare(
+            "SELECT record FROM coord WHERE org = ?1 AND name IN ('of.agent_question', 'of.ask_ref')",
+        ) {
+            if let Ok(rows) = st.query_map(params![org], |r| r.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        let candidates = [
+                            v.pointer("/of.payload/ref").and_then(|x| x.as_str()),
+                            v.pointer("/of.payload/card_ref").and_then(|x| x.as_str()),
+                            v.get("ref").and_then(|x| x.as_str()),
+                            v.get("card_ref").and_then(|x| x.as_str()),
+                        ];
+                        for s in candidates.into_iter().flatten() {
+                            if let Some((p, n)) = extract_prefix_num(s) {
+                                let e = by_prefix.entry(p).or_insert(0);
+                                if n > *e {
+                                    *e = n;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Also incorporate MAX(number) per prefix from `card_refs`.
+        if let Ok(mut st) = conn.prepare(
+            "SELECT prefix, MAX(number) FROM card_refs WHERE org = ?1 GROUP BY prefix",
+        ) {
+            if let Ok(rows) = st.query_map(params![org], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for (p, n) in rows.flatten() {
+                    if !p.is_empty() && n >= 0 {
+                        let e = by_prefix.entry(p).or_insert(0);
+                        if n > *e {
+                            *e = n;
+                        }
+                    }
+                }
+            }
+        }
+        // Merge org-scoped floors from ask-refs.json (never cross-org).
+        if let Some(org_floors) = scoped_floors.get(&org) {
+            for (p, n) in org_floors {
+                let e = by_prefix.entry(p.clone()).or_insert(0);
+                if *n > *e {
+                    *e = *n;
+                }
+            }
+        }
+        let max_all = by_prefix.values().copied().max().unwrap_or(0);
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let tx_res: Result<()> = (|| {
+            for (p, n) in by_prefix {
+                conn.execute(
+                    "INSERT OR IGNORE INTO card_seeds (org, prefix, highest, at, by) VALUES (?1, ?2, ?3, ?4, 'migration')",
+                    params![org, p, n, ts],
+                )?;
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO card_seeds (org, prefix, highest, at, by) VALUES (?1, '*', ?2, ?3, 'migration')",
+                params![org, max_all, ts],
+            )?;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn open_server_db(state_dir: &Path) -> Result<Connection> {
     fs::create_dir_all(state_dir)?;
     #[cfg(unix)]
@@ -516,6 +672,7 @@ pub fn open_server_db(state_dir: &Path) -> Result<Connection> {
     }
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=10000;")?;
     conn.execute_batch(DDL)?;
+    migrate_server_db(&conn, state_dir)?;
     Ok(conn)
 }
 
@@ -3351,5 +3508,76 @@ mod tests {
         // Human inbox stays denied
         let err_human = check_holder_session(&conn, "m1", "acme", "founder", "").unwrap_err();
         assert_eq!(err_human.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn migrate_server_db_seeds_card_refs_without_cross_org_bleed() {
+        let tmp = std::env::temp_dir().join(format!("of-coord-mig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let state_dir = tmp.join("server");
+        fs::create_dir_all(&state_dir).unwrap();
+        // Flat top-level floor must NOT bleed across orgs; org-scoped entry applies only to that org
+        fs::write(
+            tmp.join("ask-refs.json"),
+            r#"{"GLOBAL": 999, "alpha": {"AL": 75}}"#,
+        )
+        .unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(DDL).unwrap();
+        conn.execute(
+            "INSERT INTO coord (org, event_id, name, ts, host_id, record, added)
+             VALUES ('alpha', 'e1', 'of.agent_question', '2026-11-01T00:00:00Z', 'h1', ?1, 1.0)",
+            params![json!({"of.payload": {"ref": "AL-42"}}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO coord (org, event_id, name, ts, host_id, record, added)
+             VALUES ('beta', 'e2', 'of.ask_ref', '2026-11-01T00:00:00Z', 'h1', ?1, 1.0)",
+            params![json!({"of.payload": {"ref": "BT-12"}}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO card_refs (event_id, org, prefix, number, machine_id, at)
+             VALUES ('e3', 'beta', 'BT', 19, 'h1', '2026-11-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        // Irrelevant event type should be ignored
+        conn.execute(
+            "INSERT INTO coord (org, event_id, name, ts, host_id, record, added)
+             VALUES ('beta', 'e4', 'of.turn_end', '2026-11-01T00:00:00Z', 'h1', ?1, 1.0)",
+            params![json!({"of.payload": {"ref": "BT-9999"}}).to_string()],
+        )
+        .unwrap();
+
+        migrate_server_db(&conn, &state_dir).unwrap();
+
+        let alpha_al: i64 = conn
+            .query_row(
+                "SELECT highest FROM card_seeds WHERE org = 'alpha' AND prefix = 'AL'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alpha_al, 75);
+        let beta_bt: i64 = conn
+            .query_row(
+                "SELECT highest FROM card_seeds WHERE org = 'beta' AND prefix = 'BT'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(beta_bt, 19);
+        let beta_global: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM card_seeds WHERE org = 'beta' AND prefix = 'GLOBAL'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(beta_global, 0);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

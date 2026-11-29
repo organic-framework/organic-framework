@@ -1009,29 +1009,182 @@ fn collect_position_door_urls(lock: &Value, state_dir: &Path, position: &str) ->
     out
 }
 
-fn find_session_rollout(root: &Path, session_id: &str) -> Option<PathBuf> {
-    let sessions_dir = root.join("sessions");
-    if !sessions_dir.is_dir() {
-        return None;
+#[cfg(unix)]
+fn open_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
     }
-    let mut stack = vec![sessions_dir];
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
+}
+
+fn validate_session_id(sid: &str) -> Result<()> {
+    if sid.is_empty()
+        || sid == "."
+        || sid == ".."
+        || sid.contains('/')
+        || sid.contains('\\')
+        || sid.contains('\0')
+    {
+        bail!("invalid session_id {sid:?} for session_tree carry");
+    }
+    Ok(())
+}
+
+fn validate_search_dir(sub: &str) -> Result<PathBuf> {
+    if sub.is_empty() || sub.contains('\0') {
+        bail!("invalid search_dir {sub:?} in session_transfer");
+    }
+    let p = Path::new(sub);
+    let mut normal_count = 0usize;
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(_) => normal_count += 1,
+            _ => bail!("invalid search_dir {sub:?}: only normal relative path components are allowed"),
+        }
+    }
+    if normal_count == 0 {
+        bail!("invalid search_dir {sub:?}: no normal path components");
+    }
+    Ok(p.to_path_buf())
+}
+
+fn verify_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<()> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(c) => {
+                cur.push(c);
+                if let Ok(m) = fs::symlink_metadata(&cur) {
+                    if m.file_type().is_symlink() {
+                        bail!(
+                            "refusing to carry session file through symlink destination path: {}",
+                            cur.display()
+                        );
+                    }
+                }
+            }
+            _ => bail!(
+                "refusing non-normal relative path component during session carry: {}",
+                rel.display()
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn read_regular_file_nofollow(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(open_nofollow_flag());
+    }
+    let mut f = opts
+        .open(path)
+        .with_context(|| format!("opening session file {} with O_NOFOLLOW", path.display()))?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        bail!("refusing to carry non-regular file {}", path.display());
+    }
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn collect_matching_session_files(root: &Path, subdirs: &[PathBuf], session_id: &str) -> Result<Vec<PathBuf>> {
     let mut matches = Vec::new();
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.is_file() {
+    for sub in subdirs {
+        let base = root.join(sub);
+        let Ok(meta) = fs::symlink_metadata(&base) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let mut stack = vec![base];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Ok(m) = fs::symlink_metadata(&p) else { continue };
+                if m.file_type().is_symlink() {
+                    // Never follow symlinks inside session trees.
+                    continue;
+                }
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.ends_with(".jsonl") && name.contains(session_id) {
+                if m.is_dir() {
+                    if name == session_id {
+                        // Copy all regular files inside a session-specific directory.
+                        let mut sub_stack = vec![p];
+                        while let Some(sd) = sub_stack.pop() {
+                            let Ok(srd) = fs::read_dir(&sd) else { continue };
+                            for se in srd.flatten() {
+                                let sp = se.path();
+                                let Ok(sm) = fs::symlink_metadata(&sp) else { continue };
+                                if sm.file_type().is_symlink() {
+                                    bail!("refusing to carry symlink inside session tree: {}", sp.display());
+                                }
+                                if sm.is_dir() {
+                                    sub_stack.push(sp);
+                                } else if sm.is_file() {
+                                    matches.push(sp);
+                                }
+                            }
+                        }
+                    } else {
+                        stack.push(p);
+                    }
+                } else if m.is_file() && name.ends_with(".jsonl") && name.contains(session_id) {
                     matches.push(p);
                 }
             }
         }
     }
     matches.sort();
-    matches.pop()
+    Ok(matches)
 }
 
 fn transfer_session_history(transfer: &Value, tx: &mut FileTransaction) -> Result<Option<PathBuf>> {
@@ -1039,6 +1192,7 @@ fn transfer_session_history(transfer: &Value, tx: &mut FileTransaction) -> Resul
         .get("session_id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("session_transfer missing session_id"))?;
+    validate_session_id(sid)?;
     let from_home = expand_tilde(
         transfer
             .get("from_home")
@@ -1051,26 +1205,58 @@ fn transfer_session_history(transfer: &Value, tx: &mut FileTransaction) -> Resul
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("session_transfer missing to_home"))?,
     );
-    if let Some(existing) = find_session_rollout(&to_home, sid) {
-        return Ok(Some(existing));
+    let raw_subdirs: Vec<String> = transfer
+        .get("search_dirs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["sessions".to_string()]);
+    let mut subdirs = Vec::with_capacity(raw_subdirs.len());
+    for s in &raw_subdirs {
+        subdirs.push(validate_search_dir(s)?);
     }
-    let Some(src) = find_session_rollout(&from_home, sid) else {
+
+    let sources = collect_matching_session_files(&from_home, &subdirs, sid)?;
+    if sources.is_empty() {
+        let existing = collect_matching_session_files(&to_home, &subdirs, sid)?;
+        if let Some(first_existing) = existing.last() {
+            return Ok(Some(first_existing.clone()));
+        }
         bail!(
-            "cannot carry session {sid:?} from {} to {}: rollout file not found in source or destination",
+            "cannot carry session {sid:?} from {} to {}: session files not found in source or destination",
             from_home.display(),
             to_home.display()
         );
-    };
-    let rel = src
-        .strip_prefix(&from_home)
-        .with_context(|| format!("computing relative rollout path for {}", src.display()))?;
-    let dst = to_home.join(rel);
-    let bytes = fs::read(&src)?;
-    tx.write(&dst, &bytes, 0o600)?;
-    if !dst.is_file() {
-        bail!("failed to verify transferred rollout at {}", dst.display());
     }
-    Ok(Some(dst))
+    let mut last_dst = None;
+    for src in sources {
+        let rel = src
+            .strip_prefix(&from_home)
+            .with_context(|| format!("computing relative session path for {}", src.display()))?;
+        verify_no_symlink_ancestors(&to_home, rel)?;
+        let dst = to_home.join(rel);
+        if let Ok(dm) = fs::symlink_metadata(&dst) {
+            if dm.file_type().is_symlink() {
+                bail!("refusing to overwrite symlink destination: {}", dst.display());
+            }
+            if dm.is_file() {
+                // Already present at destination; keep it and continue copying any missing files.
+                last_dst = Some(dst);
+                continue;
+            }
+        }
+        let bytes = read_regular_file_nofollow(&src)?;
+        tx.write(&dst, &bytes, 0o600)?;
+        if !dst.is_file() {
+            bail!("failed to verify transferred session file at {}", dst.display());
+        }
+        last_dst = Some(dst);
+    }
+    Ok(last_dst)
 }
 
 const LIVE_SNAPSHOT_MAX_AGE_SECS: f64 = 120.0;
@@ -1477,6 +1663,7 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
         "terminal": opts.terminal,
         "terminal_bin": opts.terminal_bin,
         "project_dir": project.display().to_string(),
+        "state_dir": state_dir.display().to_string(),
         "home_dir": home_dir().display().to_string(),
         "brief_text": brief_text,
         "mcp_doors": door_urls,
@@ -1623,6 +1810,11 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
                 cmd.args(rest);
                 if let Some(cwd_s) = plan.get("cwd").and_then(|v| v.as_str()) {
                     cmd.current_dir(expand_tilde(cwd_s));
+                }
+                if let Some(unset_arr) = plan.get("unset_env").and_then(|v| v.as_array()) {
+                    for k in unset_arr.iter().filter_map(|x| x.as_str()) {
+                        cmd.env_remove(k);
+                    }
                 }
                 if let Some(env_map) = plan.get("env").and_then(|v| v.as_object()) {
                     for (k, v) in env_map {
@@ -2091,6 +2283,87 @@ return M
             .unwrap_err()
             .to_string()
             .contains("cannot verify whether existing holder"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_tree_carry_validates_paths_symlinks_and_completes_partial_carry() {
+        let tmp = std::env::temp_dir().join(format!("of-lc-carry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let from_home = tmp.join("from");
+        let to_home = tmp.join("to");
+        let sid = "sess-abc-123";
+        fs::create_dir_all(from_home.join("projects/p1")).unwrap();
+        fs::create_dir_all(from_home.join("file-history").join(sid)).unwrap();
+        fs::create_dir_all(to_home.join("projects/p1")).unwrap();
+
+        fs::write(from_home.join("projects/p1").join(format!("{sid}.jsonl")), b"line1\n").unwrap();
+        fs::write(from_home.join("file-history").join(sid).join("snap1.txt"), b"snap1").unwrap();
+        fs::write(from_home.join("file-history").join(sid).join("snap2.txt"), b"snap2").unwrap();
+        // Pre-populate 1 of 3 files in destination to test partial carry completion
+        fs::write(to_home.join("projects/p1").join(format!("{sid}.jsonl")), b"line1\n").unwrap();
+
+        let mut tx = FileTransaction::new();
+        // Reject bad session_id and bad search_dirs
+        let bad_sid = json!({
+            "session_id": "../escape",
+            "from_home": from_home.display().to_string(),
+            "to_home": to_home.display().to_string(),
+            "search_dirs": ["projects"],
+        });
+        assert!(transfer_session_history(&bad_sid, &mut tx).is_err());
+
+        let bad_dir = json!({
+            "session_id": sid,
+            "from_home": from_home.display().to_string(),
+            "to_home": to_home.display().to_string(),
+            "search_dirs": ["../etc"],
+        });
+        assert!(transfer_session_history(&bad_dir, &mut tx).is_err());
+
+        let abs_dir = json!({
+            "session_id": sid,
+            "from_home": from_home.display().to_string(),
+            "to_home": to_home.display().to_string(),
+            "search_dirs": ["/etc"],
+        });
+        assert!(transfer_session_history(&abs_dir, &mut tx).is_err());
+
+        // Valid partial carry must copy the remaining 2 files!
+        let good = json!({
+            "session_id": sid,
+            "from_home": from_home.display().to_string(),
+            "to_home": to_home.display().to_string(),
+            "search_dirs": ["projects", "file-history"],
+        });
+        transfer_session_history(&good, &mut tx).unwrap();
+        assert_eq!(
+            fs::read(to_home.join("file-history").join(sid).join("snap1.txt")).unwrap(),
+            b"snap1"
+        );
+        assert_eq!(
+            fs::read(to_home.join("file-history").join(sid).join("snap2.txt")).unwrap(),
+            b"snap2"
+        );
+
+        // Symlink ancestor under to_home must be rejected
+        #[cfg(unix)]
+        {
+            let to_sym = tmp.join("to_sym");
+            let outside = tmp.join("outside");
+            fs::create_dir_all(&to_sym).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, to_sym.join("projects")).unwrap();
+            let mut tx2 = FileTransaction::new();
+            let sym_xfer = json!({
+                "session_id": sid,
+                "from_home": from_home.display().to_string(),
+                "to_home": to_sym.display().to_string(),
+                "search_dirs": ["projects"],
+            });
+            assert!(transfer_session_history(&sym_xfer, &mut tx2).is_err());
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -182,6 +182,57 @@ pub struct DoorManifest {
     pub mcp_doors: Vec<McpDoorSpec>,
 }
 
+fn deserialize_opt_string_or_vec<'de, D>(deserializer: D) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{self, SeqAccess, Visitor};
+    struct StringOrVec;
+    impl<'de> Visitor<'de> for StringOrVec {
+        type Value = Option<Vec<String>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string, a sequence of strings, or null")
+        }
+        fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> std::result::Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            if v.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(vec![v.to_string()]))
+            }
+        }
+        fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+            if v.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(vec![v]))
+            }
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element::<String>()? {
+                if !item.is_empty() {
+                    out.push(item);
+                }
+            }
+            if out.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(out))
+            }
+        }
+    }
+    deserializer.deserialize_option(StringOrVec)
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct McpDoorSpec {
     pub name: String,
@@ -192,6 +243,8 @@ pub struct McpDoorSpec {
     pub oauth_file: Option<String>,
     #[serde(default)]
     pub bearer_token_file: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_vec")]
+    pub headers_helper_cmd: Option<Vec<String>>,
     #[serde(default)]
     pub emit_tokens_dir: Option<String>,
     /// Optional loopback-only compatibility path (e.g. `"/mcp"`) that maps to the door's
@@ -244,10 +297,20 @@ fn default_exec_timeout() -> u64 {
 pub struct HttpProxySpec {
     pub name: String,
     pub bind: String,
+    #[serde(default)]
     pub upstream_host: String,
-    pub upstream_port: u16,
+    #[serde(default)]
+    pub upstream_port: Option<u16>,
     #[serde(default)]
     pub upstream_sni: Option<String>,
+    #[serde(default)]
+    pub use_system_roots: bool,
+    #[serde(default)]
+    pub auth_header_prefix: Option<String>,
+    #[serde(default)]
+    pub allowed_methods: Vec<String>,
+    #[serde(default)]
+    pub deny_path_patterns: Vec<String>,
     #[serde(default)]
     pub context_name: Option<String>,
     #[serde(default)]
@@ -258,7 +321,7 @@ pub struct HttpProxySpec {
     pub profiles: Vec<ProxyProfileSpec>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct ProxyProfileSpec {
     pub name: String,
     #[serde(default)]
@@ -267,6 +330,16 @@ pub struct ProxyProfileSpec {
     pub ca_pem_path: Option<String>,
     #[serde(default)]
     pub bearer_token_path: Option<String>,
+    #[serde(default)]
+    pub auth_header_prefix: Option<String>,
+    #[serde(default)]
+    pub headers_json_file: Option<String>,
+    #[serde(default)]
+    pub header_map: HashMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_vec")]
+    pub token_helper_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub token_ttl_seconds: Option<u64>,
     #[serde(default)]
     pub default: bool,
     #[serde(default)]
@@ -332,19 +405,375 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[derive(Clone)]
+struct DynamicTokenSource {
+    cmd: Vec<String>,
+    ttl_seconds: u64,
+    cache: Arc<Mutex<Option<CachedToken>>>,
+}
+
+#[derive(Clone)]
 struct BoundIdentity {
     identity: String,
     profile: String,
     upstream_token: String,
+    auth_header_prefix: String,
+    extra_headers: Vec<(String, String)>,
+    dynamic_token: Option<DynamicTokenSource>,
 }
 
 struct LoadedClientCred {
-    ca_pem: Vec<u8>,
+    ca_pem: Option<Vec<u8>>,
     token: String,
+    extra_headers: Vec<(String, String)>,
+    upstream_host: Option<String>,
+    upstream_port: Option<u16>,
+    dynamic_token: Option<DynamicTokenSource>,
 }
 
-/// Extract CA PEM and bearer token from either a YAML client config or explicit CA+token files.
-fn load_profile_cred(spec: &ProxyProfileSpec) -> Result<LoadedClientCred> {
+const HELPER_TIMEOUT: Duration = Duration::from_secs(15);
+const HELPER_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+fn is_rfc7230_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+fn validate_header_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(anyhow!("empty header name"));
+    }
+    if !name.bytes().all(is_rfc7230_tchar) {
+        return Err(anyhow!("invalid RFC 7230 header name: {name:?}"));
+    }
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host" | "authorization" | "content-length" | "transfer-encoding" | "connection"
+    ) {
+        return Err(anyhow!("reserved header name not allowed in header_map: {name:?}"));
+    }
+    Ok(())
+}
+
+fn validate_header_value(label: &str, val: &str) -> Result<()> {
+    if val
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(anyhow!("{label} contains disallowed control/CRLF/NUL bytes"));
+    }
+    Ok(())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Validate and canonicalize an HTTP/1.1 request target for `deny_path_patterns` matching.
+/// Fails closed (returns `Err`) on non-origin-form targets, backslashes, NUL/control chars,
+/// malformed `%XX`, and double-encoded `%25`.
+fn canonicalize_request_path(raw_target: &str) -> std::result::Result<String, String> {
+    if !raw_target.starts_with('/') {
+        return Err("request target must be origin-form starting with '/'".into());
+    }
+    if raw_target
+        .bytes()
+        .any(|b| b == b'\\' || b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return Err("request target contains disallowed control or backslash characters".into());
+    }
+    // Reject encoded NUL anywhere in raw target (including query/fragment).
+    let raw_bytes = raw_target.as_bytes();
+    for i in 0..raw_bytes.len().saturating_sub(2) {
+        if raw_bytes[i] == b'%' && raw_bytes[i + 1] == b'0' && raw_bytes[i + 2] == b'0' {
+            return Err("request target contains encoded NUL byte".into());
+        }
+    }
+    // Strip ?query and #fragment
+    let path_end = raw_target
+        .find(|c| c == '?' || c == '#')
+        .unwrap_or(raw_target.len());
+    let path_part = &raw_target[..path_end];
+
+    // Percent-decode once, rejecting malformed %XX, %25 (double-encoding), %00, %5c, control chars.
+    let bytes = path_part.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("malformed percent-encoding in request target".into());
+            }
+            let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+                return Err("malformed percent-encoding in request target".into());
+            };
+            let b = (hi << 4) | lo;
+            if b == b'%' {
+                return Err("double-encoded percent sequence (%25) is not allowed".into());
+            }
+            if b == 0 || b < 0x20 || b == 0x7f || b == b'\\' {
+                return Err("disallowed encoded character in request target".into());
+            }
+            decoded.push(b);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded_str =
+        String::from_utf8(decoded).map_err(|_| "non-utf8 percent-decoded request target".to_string())?;
+
+    // Collapse `//` and resolve `.` and `..` segments per RFC 3986.
+    let trailing_slash = decoded_str.ends_with('/')
+        || decoded_str.ends_with("/.")
+        || decoded_str.ends_with("/..");
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in decoded_str.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        Ok("/".to_string())
+    } else if trailing_slash {
+        Ok(format!("/{}/", stack.join("/")))
+    } else {
+        Ok(format!("/{}", stack.join("/")))
+    }
+}
+
+fn validate_helper_binary(raw_bin: &str) -> Result<PathBuf> {
+    if raw_bin.is_empty() || raw_bin.contains('\0') {
+        return Err(anyhow!("invalid helper binary path"));
+    }
+    if Path::new(raw_bin)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(anyhow!("helper binary path must not contain '..'"));
+    }
+    let bin = expand_home(raw_bin);
+    if !bin.is_absolute() {
+        return Err(anyhow!(
+            "helper binary must be an absolute path (bare PATH names are not allowed)"
+        ));
+    }
+    if bin
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(anyhow!("resolved helper binary path must not contain '..'"));
+    }
+    Ok(bin)
+}
+
+fn run_helper_command(cmd_argv: &[String]) -> Result<String> {
+    run_helper_command_with_timeout(cmd_argv, HELPER_TIMEOUT)
+}
+
+fn run_helper_command_with_timeout(cmd_argv: &[String], timeout: Duration) -> Result<String> {
+    use std::io::Read;
+    if cmd_argv.is_empty() {
+        return Err(anyhow!("empty helper command"));
+    }
+    let bin = validate_helper_binary(&cmd_argv[0])?;
+    let mut cmd = Command::new(&bin);
+    for arg in &cmd_argv[1..] {
+        cmd.arg(expand_home(arg));
+    }
+    let mut child = cmd
+        .env("SSH_AUTH_SOCK", "")
+        .env("OF_AUTOMATION", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawning credential helper {}", bin.display()))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let cap = (HELPER_MAX_OUTPUT_BYTES as u64) + 1;
+    let out_reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(p) = stdout_pipe {
+            p.take(cap).read_to_end(&mut buf)?;
+        }
+        Ok(buf)
+    });
+    let err_reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(p) = stderr_pipe {
+            p.take(cap).read_to_end(&mut buf)?;
+        }
+        Ok(buf)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
+                    return Err(anyhow!(
+                        "credential helper timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+
+    let stdout_bytes = out_reader
+        .join()
+        .map_err(|_| anyhow!("credential helper stdout reader panicked"))??;
+    let _stderr_bytes = err_reader
+        .join()
+        .map_err(|_| anyhow!("credential helper stderr reader panicked"))??;
+
+    if stdout_bytes.len() > HELPER_MAX_OUTPUT_BYTES {
+        return Err(anyhow!(
+            "credential helper stdout exceeded {} byte limit",
+            HELPER_MAX_OUTPUT_BYTES
+        ));
+    }
+    if !status.success() {
+        return Err(anyhow!(
+            "credential helper failed (exit {:?})",
+            status.code()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_string())
+}
+
+fn parse_bearer_from_helper_output(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("credential helper returned empty output"));
+    }
+    let tok = if trimmed.starts_with('{') {
+        let v: Value = serde_json::from_str(trimmed).context("parsing JSON from credential helper")?;
+        if let Some(t) = v.get("token").or_else(|| v.get("access_token")).and_then(|x| x.as_str()) {
+            t.trim().to_string()
+        } else if let Some(obj) = v.as_object() {
+            let mut found = None;
+            for (k, val) in obj {
+                if k.eq_ignore_ascii_case("authorization") {
+                    if let Some(s) = val.as_str() {
+                        let s = s.trim();
+                        if let Some(rest) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
+                            found = Some(rest.trim().to_string());
+                        } else {
+                            found = Some(s.to_string());
+                        }
+                        break;
+                    }
+                }
+            }
+            found.ok_or_else(|| anyhow!("credential helper JSON missing token or Authorization header"))?
+        } else {
+            return Err(anyhow!("credential helper JSON missing token or Authorization header"));
+        }
+    } else {
+        trimmed.to_string()
+    };
+    if tok.is_empty() {
+        return Err(anyhow!("credential helper returned empty token"));
+    }
+    validate_header_value("credential helper token", &tok)?;
+    Ok(tok)
+}
+
+/// Extract CA PEM and upstream auth credentials from kubeconfig, explicit files,
+/// multi-header JSON file, or dynamic token helper command.
+fn load_profile_cred(spec: &ProxyProfileSpec, use_system_roots: bool) -> Result<LoadedClientCred> {
+    if let Some(cmd) = &spec.token_helper_cmd {
+        let raw = run_helper_command(cmd)?;
+        let token = parse_bearer_from_helper_output(&raw)?;
+        let (ca_pem, upstream_host, upstream_port) = if raw.trim().starts_with('{') {
+            let v: Value = serde_json::from_str(raw.trim()).context("parsing token helper JSON")?;
+            let ca = v
+                .get("ca_pem")
+                .and_then(|x| x.as_str())
+                .map(|s| s.as_bytes().to_vec())
+                .or_else(|| {
+                    v.get("ca_pem_b64")
+                        .and_then(|x| x.as_str())
+                        .and_then(|b| B64.decode(b.trim()).ok())
+                });
+            let uh = match v.get("upstream_host").and_then(|x| x.as_str()) {
+                Some(s) => {
+                    let s = s.trim();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        validate_header_value("helper upstream_host", s)?;
+                        if s.chars().any(char::is_whitespace) {
+                            return Err(anyhow!("helper upstream_host contains whitespace"));
+                        }
+                        Some(s.to_string())
+                    }
+                }
+                None => None,
+            };
+            let up = match v.get("upstream_port") {
+                Some(Value::Null) | None => None,
+                Some(val) => {
+                    let p = val
+                        .as_u64()
+                        .ok_or_else(|| anyhow!("helper upstream_port must be an integer 1..=65535"))?;
+                    if p == 0 || p > 65535 {
+                        return Err(anyhow!("helper upstream_port {p} out of valid range 1..=65535"));
+                    }
+                    Some(p as u16)
+                }
+            };
+            (ca, uh, up)
+        } else {
+            (None, None, None)
+        };
+        let ca_final = match ca_pem {
+            Some(c) => Some(c),
+            None if use_system_roots => None,
+            None => match &spec.ca_pem_path {
+                Some(p) => Some(fs::read(expand_home(p))?),
+                None => return Err(anyhow!("profile {} missing ca_pem from helper or ca_pem_path", spec.name)),
+            },
+        };
+        let ttl = spec.token_ttl_seconds.unwrap_or(45);
+        let dyn_src = DynamicTokenSource {
+            cmd: cmd.clone(),
+            ttl_seconds: ttl,
+            cache: Arc::new(Mutex::new(Some(CachedToken {
+                token: token.clone(),
+                expires_at: Instant::now() + Duration::from_secs(ttl),
+            }))),
+        };
+        return Ok(LoadedClientCred {
+            ca_pem: ca_final,
+            token,
+            extra_headers: Vec::new(),
+            upstream_host,
+            upstream_port,
+            dynamic_token: Some(dyn_src),
+        });
+    }
     if let Some(src) = &spec.source_client_config {
         let path = expand_home(src);
         let raw = fs::read_to_string(&path)
@@ -369,24 +798,73 @@ fn load_profile_cred(spec: &ProxyProfileSpec) -> Result<LoadedClientCred> {
             .ok_or_else(|| anyhow!("missing user.token in {}", path.display()))?
             .trim()
             .to_string();
+        validate_header_value("source_client_config token", &token)?;
         let ca_pem = B64
             .decode(ca_b64.trim())
             .with_context(|| format!("decoding base64 CA in {}", path.display()))?;
-        return Ok(LoadedClientCred { ca_pem, token });
+        return Ok(LoadedClientCred {
+            ca_pem: Some(ca_pem),
+            token,
+            extra_headers: Vec::new(),
+            upstream_host: None,
+            upstream_port: None,
+            dynamic_token: None,
+        });
     }
-    let ca_path = expand_home(
-        spec.ca_pem_path
-            .as_deref()
-            .ok_or_else(|| anyhow!("profile {} missing source_client_config or ca_pem_path", spec.name))?,
-    );
+    let ca_pem = if use_system_roots && spec.ca_pem_path.is_none() {
+        None
+    } else {
+        let ca_path = expand_home(
+            spec.ca_pem_path
+                .as_deref()
+                .ok_or_else(|| anyhow!("profile {} missing source_client_config or ca_pem_path", spec.name))?,
+        );
+        Some(fs::read(&ca_path)?)
+    };
+    if let Some(hj) = &spec.headers_json_file {
+        let path = expand_home(hj);
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("reading headers_json_file {}", path.display()))?;
+        let v: Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing headers_json_file {}", path.display()))?;
+        let mut hdrs = Vec::new();
+        let mut keys: Vec<&String> = spec.header_map.keys().collect();
+        keys.sort();
+        for hdr_name in keys {
+            validate_header_name(hdr_name)?;
+            let json_key = &spec.header_map[hdr_name];
+            let val = v
+                .get(json_key)
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| anyhow!("headers_json_file missing field {:?} for header {:?}", json_key, hdr_name))?
+                .trim()
+                .to_string();
+            validate_header_value(&format!("header {hdr_name:?}"), &val)?;
+            hdrs.push((hdr_name.clone(), val));
+        }
+        return Ok(LoadedClientCred {
+            ca_pem,
+            token: String::new(),
+            extra_headers: hdrs,
+            upstream_host: None,
+            upstream_port: None,
+            dynamic_token: None,
+        });
+    }
     let tok_path = expand_home(
         spec.bearer_token_path
             .as_deref()
             .ok_or_else(|| anyhow!("profile {} missing bearer_token_path", spec.name))?,
     );
+    let token = fs::read_to_string(&tok_path)?.trim().to_string();
+    validate_header_value("bearer_token_path token", &token)?;
     Ok(LoadedClientCred {
-        ca_pem: fs::read(&ca_path)?,
-        token: fs::read_to_string(&tok_path)?.trim().to_string(),
+        ca_pem,
+        token,
+        extra_headers: Vec::new(),
+        upstream_host: None,
+        upstream_port: None,
+        dynamic_token: None,
     })
 }
 
@@ -446,22 +924,83 @@ fn parse_server_name(sni: &str) -> Result<ServerName<'static>> {
     }
 }
 
-/// Rewrite an HTTP/1.1 request head, authenticating the caller's door bearer token and swapping
-/// in the real upstream bearer token + upstream Host header. Preserves Upgrade headers for SPDY/WS.
-fn rewrite_http1_head(
+#[derive(Clone, Default)]
+struct ProxyPolicy {
+    allowed_methods: Vec<String>,
+    deny_path_patterns: Vec<String>,
+}
+
+#[derive(Debug)]
+enum ProxyRewriteErr {
+    Unauthorized(&'static str),
+    BadRequest {
+        reason: String,
+        actor: String,
+        profile: String,
+        method: String,
+        target: String,
+    },
+    MethodNotAllowed {
+        reason: String,
+        actor: String,
+        profile: String,
+        method: String,
+        target: String,
+    },
+    Forbidden {
+        reason: String,
+        actor: String,
+        profile: String,
+        method: String,
+        target: String,
+    },
+    InvalidUpstreamHeader(String),
+}
+
+async fn resolve_bound_upstream_token(bound: &BoundIdentity) -> Result<String> {
+    if let Some(dyn_src) = &bound.dynamic_token {
+        {
+            let guard = dyn_src.cache.lock().await;
+            if let Some(c) = guard.as_ref() {
+                if c.expires_at > Instant::now() + Duration::from_secs(5) {
+                    return Ok(c.token.clone());
+                }
+            }
+        }
+        let cmd = dyn_src.cmd.clone();
+        let raw = tokio::task::spawn_blocking(move || run_helper_command(&cmd)).await??;
+        let tok = parse_bearer_from_helper_output(&raw)?;
+        validate_header_value("refreshed dynamic token", &tok)?;
+        {
+            let mut guard = dyn_src.cache.lock().await;
+            *guard = Some(CachedToken {
+                token: tok.clone(),
+                expires_at: Instant::now() + Duration::from_secs(dyn_src.ttl_seconds),
+            });
+        }
+        return Ok(tok);
+    }
+    Ok(bound.upstream_token.clone())
+}
+
+/// Rewrite an HTTP/1.1 request head, authenticating the caller's door bearer token, enforcing
+/// optional method/path policy, and swapping in the real upstream auth headers + upstream Host header.
+fn rewrite_http1_head_with_policy(
     head_bytes: &[u8],
     bindings: &[(String, BoundIdentity)],
     upstream_host_hdr: &str,
-) -> std::result::Result<(Vec<u8>, BoundIdentity, String, String), &'static str> {
-    let head_str = std::str::from_utf8(head_bytes).map_err(|_| "non-utf8 request head")?;
+    policy: &ProxyPolicy,
+    resolved_token_override: Option<&str>,
+) -> std::result::Result<(Vec<u8>, BoundIdentity, String, String), ProxyRewriteErr> {
+    let head_str = std::str::from_utf8(head_bytes).map_err(|_| ProxyRewriteErr::Unauthorized("non-utf8 request head"))?;
     let mut lines = head_str.split("\r\n");
-    let req_line = lines.next().ok_or("empty request")?;
+    let req_line = lines.next().ok_or(ProxyRewriteErr::Unauthorized("empty request"))?;
     let mut req_parts = req_line.split_whitespace();
-    let method = req_parts.next().ok_or("missing method")?.to_string();
-    let raw_target = req_parts.next().ok_or("missing target")?;
-    let version = req_parts.next().ok_or("missing version")?;
+    let method = req_parts.next().ok_or(ProxyRewriteErr::Unauthorized("missing method"))?.to_string();
+    let raw_target = req_parts.next().ok_or(ProxyRewriteErr::Unauthorized("missing target"))?;
+    let version = req_parts.next().ok_or(ProxyRewriteErr::Unauthorized("missing version"))?;
     if !version.starts_with("HTTP/1.") {
-        return Err("unsupported HTTP version");
+        return Err(ProxyRewriteErr::Unauthorized("unsupported HTTP version"));
     }
 
     // Support both `/d/<door_token>/<rest>` path-prefix auth and `Authorization: Bearer <door_token>`
@@ -485,7 +1024,7 @@ fn rewrite_http1_head(
             break;
         }
         let Some((name, val)) = line.split_once(':') else {
-            return Err("malformed header");
+            return Err(ProxyRewriteErr::Unauthorized("malformed header"));
         };
         let lower = name.trim().to_ascii_lowercase();
         let val_t = val.trim();
@@ -513,27 +1052,141 @@ fn rewrite_http1_head(
     }
 
     let Some(tok) = caller_tok else {
-        return Err("missing bearer token");
+        return Err(ProxyRewriteErr::Unauthorized("missing bearer token"));
     };
     let bound = bindings
         .iter()
         .find(|(k, _)| ct_eq(k.as_bytes(), tok.as_bytes()))
         .map(|(_, v)| v.clone())
-        .ok_or("invalid bearer token")?;
+        .ok_or(ProxyRewriteErr::Unauthorized("invalid bearer token"))?;
+
+    if !target.starts_with('/')
+        || target.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return Err(ProxyRewriteErr::BadRequest {
+            reason: "malformed request target".into(),
+            actor: bound.identity.clone(),
+            profile: bound.profile.clone(),
+            method,
+            target,
+        });
+    }
+
+    if !policy.allowed_methods.is_empty()
+        && !policy
+            .allowed_methods
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&method))
+    {
+        return Err(ProxyRewriteErr::MethodNotAllowed {
+            reason: format!("method {method} is not allowed by door policy"),
+            actor: bound.identity.clone(),
+            profile: bound.profile.clone(),
+            method,
+            target,
+        });
+    }
+    if !policy.deny_path_patterns.is_empty() {
+        let canonical = canonicalize_request_path(&target).map_err(|reason| ProxyRewriteErr::BadRequest {
+            reason,
+            actor: bound.identity.clone(),
+            profile: bound.profile.clone(),
+            method: method.clone(),
+            target: target.clone(),
+        })?;
+        let canonical_trimmed = if canonical.len() > 1 {
+            canonical.trim_end_matches('/')
+        } else {
+            canonical.as_str()
+        };
+        let denied = policy.deny_path_patterns.iter().any(|pat| {
+            glob_match_ci(pat, &canonical)
+                || glob_match_ci(pat, canonical_trimmed)
+                || glob_match_ci(pat, &target)
+        });
+        if denied {
+            return Err(ProxyRewriteErr::Forbidden {
+                reason: format!("path {canonical} is denied by door policy"),
+                actor: bound.identity.clone(),
+                profile: bound.profile.clone(),
+                method,
+                target,
+            });
+        }
+    }
+
+    let effective_tok = resolved_token_override.unwrap_or(&bound.upstream_token);
+    if let Err(e) = validate_header_value("auth_header_prefix", &bound.auth_header_prefix) {
+        return Err(ProxyRewriteErr::InvalidUpstreamHeader(e.to_string()));
+    }
+    if !effective_tok.is_empty() {
+        if let Err(e) = validate_header_value("upstream token", effective_tok) {
+            return Err(ProxyRewriteErr::InvalidUpstreamHeader(e.to_string()));
+        }
+    }
+    for (k, v) in &bound.extra_headers {
+        if let Err(e) = validate_header_name(k).and_then(|_| validate_header_value("extra header", v)) {
+            return Err(ProxyRewriteErr::InvalidUpstreamHeader(e.to_string()));
+        }
+    }
+
+    let injected_names: Vec<String> = bound
+        .extra_headers
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
 
     let mut out = String::with_capacity(head_bytes.len() + 256);
     out.push_str(&format!("{method} {target} {version}\r\n"));
     out.push_str(&format!("Host: {upstream_host_hdr}\r\n"));
-    out.push_str(&format!("Authorization: Bearer {}\r\n", bound.upstream_token));
+    if !effective_tok.is_empty() {
+        out.push_str(&format!(
+            "Authorization: {}{}\r\n",
+            bound.auth_header_prefix, effective_tok
+        ));
+    }
+    for (k, v) in &bound.extra_headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
     if !is_upgrade {
         out.push_str("Connection: close\r\n");
     }
     for h in kept_headers {
+        if let Some((hname, _)) = h.split_once(':') {
+            if injected_names.iter().any(|n| n == &hname.trim().to_ascii_lowercase()) {
+                continue;
+            }
+        }
         out.push_str(h);
         out.push_str("\r\n");
     }
     out.push_str("\r\n");
     Ok((out.into_bytes(), bound, method, target))
+}
+
+fn json_http1_error_response(status_line: &str, message: &str) -> String {
+    let body = format!("{}\n", json!({ "error": message }));
+    format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+#[cfg(test)]
+fn rewrite_http1_head(
+    head_bytes: &[u8],
+    bindings: &[(String, BoundIdentity)],
+    upstream_host_hdr: &str,
+) -> std::result::Result<(Vec<u8>, BoundIdentity, String, String), &'static str> {
+    rewrite_http1_head_with_policy(
+        head_bytes,
+        bindings,
+        upstream_host_hdr,
+        &ProxyPolicy::default(),
+        None,
+    )
+    .map_err(|_| "proxy rewrite failed")
 }
 
 async fn handle_http_proxy_conn<S>(
@@ -542,6 +1195,7 @@ async fn handle_http_proxy_conn<S>(
     org: String,
     stores: Arc<StoreDir>,
     bindings: Arc<Vec<(String, BoundIdentity)>>,
+    policy: Arc<ProxyPolicy>,
     tls: TlsConnector,
     upstream_addr: String,
     upstream_sni: ServerName<'static>,
@@ -565,19 +1219,165 @@ async fn handle_http_proxy_conn<S>(
         }
     };
 
-    let (rewritten, bound, method, target) = match rewrite_http1_head(&buf[..head_end], &bindings, &upstream_host_hdr) {
-        Ok(v) => v,
-        Err(reason) => {
-            let body = format!("{{\"error\":\"{reason}\"}}\n");
-            let resp = format!(
-                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = client.write_all(resp.as_bytes()).await;
-            return;
+    // First pass validates caller token + method/path policy
+    let (mut rewritten, bound, method, target) =
+        match rewrite_http1_head_with_policy(&buf[..head_end], &bindings, &upstream_host_hdr, &policy, None) {
+            Ok(v) => v,
+            Err(ProxyRewriteErr::Unauthorized(reason)) => {
+                let stores_c = Arc::clone(&stores);
+                let org_c = org.clone();
+                let dn = door_name.clone();
+                let reason_s = reason.to_string();
+                tokio::task::spawn_blocking(move || {
+                    let _ = stores_c.record_audit_event(
+                        &org_c,
+                        &format!("door:{dn}:unknown"),
+                        "of.door_request",
+                        "unknown",
+                        &json!({
+                            "door": dn,
+                            "decision": "deny",
+                            "status": 401,
+                            "reason": reason_s,
+                        }),
+                    );
+                });
+                let resp = json_http1_error_response("401 Unauthorized", reason);
+                let _ = client.write_all(resp.as_bytes()).await;
+                return;
+            }
+            Err(ProxyRewriteErr::BadRequest {
+                reason,
+                actor,
+                profile,
+                method,
+                target,
+            }) => {
+                let stores_c = Arc::clone(&stores);
+                let org_c = org.clone();
+                let dn = door_name.clone();
+                let reason_c = reason.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = stores_c.record_audit_event(
+                        &org_c,
+                        &format!("door:{dn}:{actor}"),
+                        "of.door_request",
+                        &actor,
+                        &json!({
+                            "door": dn,
+                            "profile": profile,
+                            "method": method,
+                            "path": target,
+                            "decision": "deny",
+                            "status": 400,
+                            "reason": reason_c,
+                        }),
+                    );
+                });
+                let resp = json_http1_error_response("400 Bad Request", &reason);
+                let _ = client.write_all(resp.as_bytes()).await;
+                return;
+            }
+            Err(ProxyRewriteErr::MethodNotAllowed {
+                reason,
+                actor,
+                profile,
+                method,
+                target,
+            }) => {
+                let stores_c = Arc::clone(&stores);
+                let org_c = org.clone();
+                let dn = door_name.clone();
+                let reason_c = reason.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = stores_c.record_audit_event(
+                        &org_c,
+                        &format!("door:{dn}:{actor}"),
+                        "of.door_request",
+                        &actor,
+                        &json!({
+                            "door": dn,
+                            "profile": profile,
+                            "method": method,
+                            "path": target,
+                            "decision": "deny",
+                            "status": 405,
+                            "reason": reason_c,
+                        }),
+                    );
+                });
+                let resp = json_http1_error_response("405 Method Not Allowed", &reason);
+                let _ = client.write_all(resp.as_bytes()).await;
+                return;
+            }
+            Err(ProxyRewriteErr::Forbidden {
+                reason,
+                actor,
+                profile,
+                method,
+                target,
+            }) => {
+                let stores_c = Arc::clone(&stores);
+                let org_c = org.clone();
+                let dn = door_name.clone();
+                let reason_c = reason.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = stores_c.record_audit_event(
+                        &org_c,
+                        &format!("door:{dn}:{actor}"),
+                        "of.door_request",
+                        &actor,
+                        &json!({
+                            "door": dn,
+                            "profile": profile,
+                            "method": method,
+                            "path": target,
+                            "decision": "deny",
+                            "status": 403,
+                            "reason": reason_c,
+                        }),
+                    );
+                });
+                let resp = json_http1_error_response("403 Forbidden", &reason);
+                let _ = client.write_all(resp.as_bytes()).await;
+                return;
+            }
+            Err(ProxyRewriteErr::InvalidUpstreamHeader(reason)) => {
+                eprintln!("of-doors: http_proxy '{}' invalid upstream header configuration: {}", door_name, reason);
+                let resp = json_http1_error_response("502 Bad Gateway", "invalid upstream credential configuration");
+                let _ = client.write_all(resp.as_bytes()).await;
+                return;
+            }
+        };
+
+    // If the bound identity uses a dynamic token helper (e.g. short-lived STS/OIDC token), refresh in RAM if expired
+    if bound.dynamic_token.is_some() {
+        match resolve_bound_upstream_token(&bound).await {
+            Ok(fresh_tok) => {
+                match rewrite_http1_head_with_policy(
+                    &buf[..head_end],
+                    &bindings,
+                    &upstream_host_hdr,
+                    &policy,
+                    Some(&fresh_tok),
+                ) {
+                    Ok((r2, _, _, _)) => rewritten = r2,
+                    Err(e) => {
+                        eprintln!("of-doors: http_proxy '{}' rewrite with refreshed token failed: {:?}", door_name, e);
+                        let resp = json_http1_error_response("502 Bad Gateway", "dynamic token refresh failed");
+                        let _ = client.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("of-doors: http_proxy '{}' dynamic token refresh failed: {e}", door_name);
+                let resp = json_http1_error_response("502 Bad Gateway", "dynamic token refresh failed");
+                let _ = client.write_all(resp.as_bytes()).await;
+                return;
+            }
         }
-    };
+    }
     let trailing = &buf[head_end..];
 
     // Audit-log asynchronously to SQLite (never blocks the hot proxy path)
@@ -598,12 +1398,8 @@ async fn handle_http_proxy_conn<S>(
     let tcp_up = match TcpStream::connect(&upstream_addr).await {
         Ok(s) => s,
         Err(e) => {
-            let body = format!("{{\"error\":\"upstream connect failed: {e}\"}}\n");
-            let resp = format!(
-                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
+            eprintln!("of-doors: http_proxy '{}' upstream connect failed: {e}", door_name);
+            let resp = json_http1_error_response("502 Bad Gateway", "upstream connect failed");
             let _ = client.write_all(resp.as_bytes()).await;
             return;
         }
@@ -611,12 +1407,8 @@ async fn handle_http_proxy_conn<S>(
     let mut tls_up = match tls.connect(upstream_sni, tcp_up).await {
         Ok(s) => s,
         Err(e) => {
-            let body = format!("{{\"error\":\"upstream TLS handshake failed: {e}\"}}\n");
-            let resp = format!(
-                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
+            eprintln!("of-doors: http_proxy '{}' upstream TLS handshake failed: {e}", door_name);
+            let resp = json_http1_error_response("502 Bad Gateway", "upstream TLS handshake failed");
             let _ = client.write_all(resp.as_bytes()).await;
             return;
         }
@@ -629,6 +1421,21 @@ async fn handle_http_proxy_conn<S>(
         return;
     }
     let _ = tokio::io::copy_bidirectional(&mut client, &mut tls_up).await;
+}
+
+fn resolve_upstream_port(spec_port: Option<u16>, helper_port: Option<u16>) -> Result<u16> {
+    if let Some(p) = spec_port {
+        if p > 0 {
+            return Ok(p);
+        }
+    }
+    if let Some(hp) = helper_port {
+        if hp == 0 {
+            return Err(anyhow!("invalid helper upstream_port 0 (must be 1..=65535)"));
+        }
+        return Ok(hp);
+    }
+    Ok(default_https_port())
 }
 
 async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir>) -> Result<String> {
@@ -652,6 +1459,9 @@ async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir
     };
 
     let mut first_ca: Option<Vec<u8>> = None;
+    let mut helper_upstream_host: Option<String> = None;
+    let mut helper_upstream_port: Option<u16> = None;
+    let mut loaded_profiles = 0usize;
     let mut bindings: Vec<(String, BoundIdentity)> = Vec::new();
     let emit_dir = spec.emit_client_configs_dir.as_deref().map(expand_home);
     if let Some(dir) = &emit_dir {
@@ -665,28 +1475,51 @@ async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir
     let ctx_name = spec.context_name.clone().unwrap_or_else(|| spec.name.clone());
 
     for prof in &spec.profiles {
-        let cred = match load_profile_cred(prof) {
+        let prefix = prof
+            .auth_header_prefix
+            .clone()
+            .or_else(|| spec.auth_header_prefix.clone())
+            .unwrap_or_else(|| "Bearer ".to_string());
+        if let Err(e) = validate_header_value("auth_header_prefix", &prefix) {
+            eprintln!("of-doors: skipping proxy profile {}/{}: {e}", spec.name, prof.name);
+            continue;
+        }
+        let cred = match load_profile_cred(prof, spec.use_system_roots) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("of-doors: skipping proxy profile {}/{}: {e}", spec.name, prof.name);
                 continue;
             }
         };
+        loaded_profiles += 1;
         if first_ca.is_none() {
-            first_ca = Some(cred.ca_pem);
+            first_ca = cred.ca_pem;
+        }
+        if helper_upstream_host.is_none() {
+            helper_upstream_host = cred.upstream_host;
+        }
+        if helper_upstream_port.is_none() {
+            helper_upstream_port = cred.upstream_port;
         }
         let mut ids = prof.identities.clone();
         if prof.default && !ids.iter().any(|x| x == "default") {
             ids.insert(0, "default".to_string());
         }
         for id in ids {
-            let door_tok = random_door_token()?;
+            let door_tok = if let Some(dir) = &emit_dir {
+                load_or_create_stable_token(&dir.join(format!("{id}.token")))?
+            } else {
+                random_door_token()?
+            };
             bindings.push((
                 door_tok.clone(),
                 BoundIdentity {
                     identity: id.clone(),
                     profile: prof.name.clone(),
                     upstream_token: cred.token.clone(),
+                    auth_header_prefix: prefix.clone(),
+                    extra_headers: cred.extra_headers.clone(),
+                    dynamic_token: cred.dynamic_token.clone(),
                 },
             ));
             if let Some(dir) = &emit_dir {
@@ -711,14 +1544,43 @@ async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir
         }
     }
 
-    let ca_pem = first_ca.ok_or_else(|| anyhow!("door {} loaded 0 valid profiles", spec.name))?;
-    let tls = build_tls_connector_from_ca(&ca_pem)?;
-    let sni_str = spec.upstream_sni.clone().unwrap_or_else(|| spec.upstream_host.clone());
+    if loaded_profiles == 0 {
+        return Err(anyhow!("door {} loaded 0 valid profiles", spec.name));
+    }
+    let tls = if let Some(ca_pem) = first_ca {
+        build_tls_connector_from_ca(&ca_pem)?
+    } else if spec.use_system_roots {
+        build_webpki_tls_connector()
+    } else {
+        return Err(anyhow!("door {} missing CA PEM and use_system_roots is false", spec.name));
+    };
+    let eff_host = if !spec.upstream_host.trim().is_empty() {
+        let h = spec.upstream_host.trim().to_string();
+        validate_header_value("upstream_host", &h)?;
+        h
+    } else {
+        helper_upstream_host
+            .ok_or_else(|| anyhow!("door {} missing upstream_host (neither configured nor returned by helper)", spec.name))?
+    };
+    let eff_port = resolve_upstream_port(spec.upstream_port, helper_upstream_port)?;
+    let sni_str = spec
+        .upstream_sni
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| eff_host.clone());
     let upstream_sni = parse_server_name(&sni_str)?;
-    let upstream_addr = format!("{}:{}", spec.upstream_host, spec.upstream_port);
-    let upstream_host_hdr = format!("{}:{}", spec.upstream_host, spec.upstream_port);
+    let upstream_addr = format!("{eff_host}:{eff_port}");
+    let upstream_host_hdr = if eff_port == 443 {
+        eff_host.clone()
+    } else {
+        format!("{eff_host}:{eff_port}")
+    };
 
     let bindings_arc = Arc::new(bindings);
+    let policy_arc = Arc::new(ProxyPolicy {
+        allowed_methods: spec.allowed_methods.clone(),
+        deny_path_patterns: spec.deny_path_patterns.clone(),
+    });
     let door_name = spec.name.clone();
     let count = bindings_arc.len();
 
@@ -740,12 +1602,13 @@ async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir
                     let org_c = org.clone();
                     let st_c = Arc::clone(&stores);
                     let b_c = Arc::clone(&bindings_arc);
+                    let pol_c = Arc::clone(&policy_arc);
                     let tls_c = tls.clone();
                     let ua = upstream_addr.clone();
                     let sni_c = upstream_sni.clone();
                     let host_c = upstream_host_hdr.clone();
                     tokio::spawn(async move {
-                        handle_http_proxy_conn(stream, dn, org_c, st_c, b_c, tls_c, ua, sni_c, host_c).await;
+                        handle_http_proxy_conn(stream, dn, org_c, st_c, b_c, pol_c, tls_c, ua, sni_c, host_c).await;
                     });
                 }
             });
@@ -772,12 +1635,13 @@ async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir
             let org_c = org.clone();
             let st_c = Arc::clone(&stores);
             let b_c = Arc::clone(&bindings_arc);
+            let pol_c = Arc::clone(&policy_arc);
             let tls_c = tls.clone();
             let ua = upstream_addr.clone();
             let sni_c = upstream_sni.clone();
             let uh = upstream_host_hdr.clone();
             tokio::spawn(async move {
-                handle_http_proxy_conn(stream, dn, org_c, st_c, b_c, tls_c, ua, sni_c, uh).await;
+                handle_http_proxy_conn(stream, dn, org_c, st_c, b_c, pol_c, tls_c, ua, sni_c, uh).await;
             });
         }
     });
@@ -2222,7 +3086,8 @@ async fn handle_mcp_door_bound(
     let bearer = match get_mcp_bearer(&state, false).await {
         Ok(b) => b,
         Err(e) => {
-            return (StatusCode::BAD_GATEWAY, format!("{{\"error\":\"door auth failed: {e}\"}}\n")).into_response();
+            eprintln!("of-doors: mcp '{}' door auth failed: {e}", state.name);
+            return (StatusCode::BAD_GATEWAY, format!("{}\n", json!({ "error": "door auth failed" }))).into_response();
         }
     };
 
@@ -2256,7 +3121,8 @@ async fn handle_mcp_door_bound(
     let up = match upstream_res {
         Ok(r) => r,
         Err(e) => {
-            return (StatusCode::BAD_GATEWAY, format!("{{\"error\":\"upstream error: {e}\"}}\n")).into_response();
+            eprintln!("of-doors: mcp '{}' upstream error: {e}", state.name);
+            return (StatusCode::BAD_GATEWAY, format!("{}\n", json!({ "error": "upstream error" }))).into_response();
         }
     };
 
@@ -2272,7 +3138,8 @@ async fn handle_mcp_door_bound(
         let (_, _, _, mut resp_body) = match finish_buffered_http(up).await {
             Ok(r) => r,
             Err(e) => {
-                return (StatusCode::BAD_GATEWAY, format!("{{\"error\":\"upstream body error: {e}\"}}\n")).into_response();
+                eprintln!("of-doors: mcp '{}' upstream body error: {e}", state.name);
+                return (StatusCode::BAD_GATEWAY, format!("{}\n", json!({ "error": "upstream body error" }))).into_response();
             }
         };
         if filter_tools {
@@ -2343,7 +3210,12 @@ async fn start_mcp_door(spec: McpDoorSpec, org: String, stores: Arc<StoreDir>) -
 
     let static_bearer = if let Some(p_str) = &spec.bearer_token_file {
         let p = expand_home(p_str);
-        Some(fs::read_to_string(&p)?.trim().to_string())
+        let tok = fs::read_to_string(&p)?.trim().to_string();
+        validate_header_value("bearer_token_file", &tok)?;
+        Some(tok)
+    } else if let Some(h_cmd) = &spec.headers_helper_cmd {
+        let raw = run_helper_command(h_cmd)?;
+        Some(parse_bearer_from_helper_output(&raw)?)
     } else {
         None
     };
@@ -2532,6 +3404,9 @@ mod tests {
                 identity: "obs_keeper".into(),
                 profile: "obs".into(),
                 upstream_token: "real-upstream-secret".into(),
+                auth_header_prefix: "Bearer ".into(),
+                extra_headers: Vec::new(),
+                dynamic_token: None,
             },
         )];
         let req = b"POST /api/v1/namespaces/monitoring/pods/p1/portforward HTTP/1.1\r\nHost: 127.0.0.1:18320\r\nAuthorization: Bearer door-tok-123\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\r\n";
@@ -2555,6 +3430,9 @@ mod tests {
                 identity: "default".into(),
                 profile: "ro".into(),
                 upstream_token: "real-tok".into(),
+                auth_header_prefix: "Bearer ".into(),
+                extra_headers: Vec::new(),
+                dynamic_token: None,
             },
         )];
         let req = b"GET /d/abc999/api/v1/namespaces?timeout=32s HTTP/1.1\r\nHost: 127.0.0.1:18320\r\n\r\n";
@@ -2613,10 +3491,156 @@ mod tests {
                 identity: "default".into(),
                 profile: "ro".into(),
                 upstream_token: "secret".into(),
+                auth_header_prefix: "Bearer ".into(),
+                extra_headers: Vec::new(),
+                dynamic_token: None,
             },
         )];
         let req = b"GET /api/v1/namespaces HTTP/1.1\r\nHost: 127.0.0.1:18320\r\nAuthorization: Bearer wrong\r\n\r\n";
         assert!(rewrite_http1_head(req, &bindings, "192.0.2.1:6443").is_err());
+    }
+
+    #[test]
+    fn proxy_enforces_method_path_policy_and_custom_headers() {
+        let bindings = vec![(
+            "tok1".to_string(),
+            BoundIdentity {
+                identity: "auditor".into(),
+                profile: "ro".into(),
+                upstream_token: "upstream-key".into(),
+                auth_header_prefix: "Token token=".into(),
+                extra_headers: vec![("X-Custom-Key".into(), "val-1".into())],
+                dynamic_token: None,
+            },
+        )];
+        let pol = ProxyPolicy {
+            allowed_methods: vec!["GET".into()],
+            deny_path_patterns: vec!["*/secrets*".into(), "/users*".into()],
+        };
+        let ok_req = b"GET /api/v1/nodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\nX-Custom-Key: spoofed\r\n\r\n";
+        let (out, _, _, _) =
+            rewrite_http1_head_with_policy(ok_req, &bindings, "api.example.test", &pol, None).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("Authorization: Token token=upstream-key\r\n"));
+        assert!(s.contains("X-Custom-Key: val-1\r\n"));
+        assert!(!s.contains("spoofed"));
+
+        let post_req = b"POST /api/v1/nodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\n\r\n";
+        assert!(matches!(
+            rewrite_http1_head_with_policy(post_req, &bindings, "api.example.test", &pol, None),
+            Err(ProxyRewriteErr::MethodNotAllowed { .. })
+        ));
+
+        let denied_req = b"GET /api/v1/namespaces/default/secrets HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\n\r\n";
+        assert!(matches!(
+            rewrite_http1_head_with_policy(denied_req, &bindings, "api.example.test", &pol, None),
+            Err(ProxyRewriteErr::Forbidden { .. })
+        ));
+
+        // Traversal, slash collapse, and single percent-encoding bypass attempts must be denied
+        for bypass_req in [
+            b"GET /api/v1/foo/../secrets HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\n\r\n".as_slice(),
+            b"GET /api//v1/./secrets?watch=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\n\r\n".as_slice(),
+            b"GET /%75sers/admin HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\n\r\n".as_slice(),
+            b"GET /a/../users HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\n\r\n".as_slice(),
+        ] {
+            assert!(
+                matches!(
+                    rewrite_http1_head_with_policy(bypass_req, &bindings, "api.example.test", &pol, None),
+                    Err(ProxyRewriteErr::Forbidden { .. })
+                ),
+                "expected Forbidden for {:?}",
+                String::from_utf8_lossy(bypass_req)
+            );
+        }
+
+        // Malformed, non-origin-form, backslash, NUL, and double-encoded targets must fail closed with 400
+        for bad_req in [
+            b"GET http://evil.test/api/v1/nodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\n\r\n".as_slice(),
+            b"GET /api\\secrets HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\n\r\n".as_slice(),
+            b"GET /api/%5csecrets HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\n\r\n".as_slice(),
+            b"GET /api/%00nodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\n\r\n".as_slice(),
+            b"GET /api/%252e%252e/secrets HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\n\r\n".as_slice(),
+            b"GET /api/%ZZnodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok1\r\n\r\n".as_slice(),
+        ] {
+            assert!(
+                matches!(
+                    rewrite_http1_head_with_policy(bad_req, &bindings, "api.example.test", &pol, None),
+                    Err(ProxyRewriteErr::BadRequest { .. })
+                ),
+                "expected BadRequest for {:?}",
+                String::from_utf8_lossy(bad_req)
+            );
+        }
+
+        assert_eq!(
+            parse_bearer_from_helper_output(r#"{"Authorization":"Bearer secret-123"}"#).unwrap(),
+            "secret-123"
+        );
+        assert_eq!(
+            parse_bearer_from_helper_output(r#"{"token":"tok-abc"}"#).unwrap(),
+            "tok-abc"
+        );
+        // Reject CRLF / NUL injection in helper token output
+        assert!(parse_bearer_from_helper_output("tok\r\nX-Injected: 1").is_err());
+        assert!(parse_bearer_from_helper_output("tok\0null").is_err());
+    }
+
+    #[test]
+    fn door_header_and_helper_hardening_checks() {
+        assert!(validate_header_name("X-Custom-Key").is_ok());
+        assert!(validate_header_name("Host").is_err());
+        assert!(validate_header_name("authorization").is_err());
+        assert!(validate_header_name("Content-Length").is_err());
+        assert!(validate_header_name("Transfer-Encoding").is_err());
+        assert!(validate_header_name("Connection").is_err());
+        assert!(validate_header_name("Bad Header").is_err());
+        assert!(validate_header_name("Bad:Header").is_err());
+        assert!(validate_header_value("test", "ok-value").is_ok());
+        assert!(validate_header_value("test", "bad\r\nvalue").is_err());
+        assert!(validate_header_value("test", "bad\nvalue").is_err());
+        assert!(validate_header_value("test", "bad\0value").is_err());
+
+        // Helper binary must be absolute and free of `..`
+        assert!(validate_helper_binary("python3").is_err());
+        assert!(validate_helper_binary("./helper.sh").is_err());
+        assert!(validate_helper_binary("/usr/local/../bin/helper").is_err());
+        assert!(validate_helper_binary("/usr/bin/env").is_ok());
+
+        // Explicit non-zero upstream_port cannot be overridden by helper
+        assert_eq!(resolve_upstream_port(Some(8443), Some(6443)).unwrap(), 8443);
+        assert_eq!(resolve_upstream_port(None, Some(6443)).unwrap(), 6443);
+        assert_eq!(resolve_upstream_port(None, None).unwrap(), 443);
+        assert!(resolve_upstream_port(None, Some(0)).is_err());
+
+        // Deserialize string or array for headers_helper_cmd and token_helper_cmd
+        let mcp_str: McpDoorSpec = serde_json::from_value(json!({
+            "name": "m1",
+            "bind": "127.0.0.1:18399",
+            "headers_helper_cmd": "/usr/local/bin/helper"
+        }))
+        .unwrap();
+        assert_eq!(mcp_str.headers_helper_cmd, Some(vec!["/usr/local/bin/helper".to_string()]));
+        let mcp_arr: McpDoorSpec = serde_json::from_value(json!({
+            "name": "m2",
+            "bind": "127.0.0.1:18399",
+            "headers_helper_cmd": ["/usr/local/bin/helper", "--flag"]
+        }))
+        .unwrap();
+        assert_eq!(
+            mcp_arr.headers_helper_cmd,
+            Some(vec!["/usr/local/bin/helper".to_string(), "--flag".to_string()])
+        );
+        let prof_str: ProxyProfileSpec = serde_json::from_value(json!({
+            "name": "p1",
+            "token_helper_cmd": "/usr/local/bin/tok"
+        }))
+        .unwrap();
+        assert_eq!(prof_str.token_helper_cmd, Some(vec!["/usr/local/bin/tok".to_string()]));
+
+        // JSON error body formatting escapes quotes cleanly
+        let resp = json_http1_error_response("403 Forbidden", "bad \"quoted\" path");
+        assert!(resp.contains(r#"{"error":"bad \"quoted\" path"}"#));
     }
 
     #[test]

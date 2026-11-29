@@ -164,20 +164,21 @@ local function strip_env_and_wrappers(toks)
       idx = idx + 1
     else
       local base = t:match("([^/]+)$") or t
-      if WRAPPERS[base] and idx < #toks then
+      local wbase = base:lower()
+      if WRAPPERS[wbase] and idx < #toks then
         idx = idx + 1
         while idx <= #toks and toks[idx]:sub(1, 1) == "-" do
           local fl = toks[idx]
           idx = idx + 1
           if fl == "--" then break end
-          if (base == "env" and (fl == "-u" or fl == "-C" or fl == "-S"))
-             or (base == "nice" and fl == "-n")
-             or (base == "timeout" and (fl == "-s" or fl == "-k" or fl == "--signal" or fl == "--kill-after"))
-             or (base == "sudo" and (fl == "-u" or fl == "-g" or fl == "-C" or fl == "-h" or fl == "-p")) then
+          if (wbase == "env" and (fl == "-u" or fl == "-C" or fl == "-S"))
+             or (wbase == "nice" and fl == "-n")
+             or (wbase == "timeout" and (fl == "-s" or fl == "-k" or fl == "--signal" or fl == "--kill-after"))
+             or (wbase == "sudo" and (fl == "-u" or fl == "-g" or fl == "-C" or fl == "-h" or fl == "-p")) then
             idx = idx + 1
           end
         end
-        if base == "timeout" and idx <= #toks and toks[idx]:match("^%d") then
+        if wbase == "timeout" and idx <= #toks and toks[idx]:match("^%d") then
           idx = idx + 1
         end
       else
@@ -490,6 +491,217 @@ local function check_grants(head, rest, grants, position, now_iso)
   return nil
 end
 
+local DEST_CMDS = { cp = true, mv = true, ln = true, install = true }
+local DIRECT_WRITE_CMDS = {
+  rm = true, rmdir = true, truncate = true, shred = true, tee = true,
+  touch = true, chmod = true, chown = true, chgrp = true, chflags = true, mkdir = true,
+}
+local SKIP_NEXT_FLAGS = {
+  cp = { ["-S"] = true, ["--suffix"] = true, ["-t"] = true, ["--target-directory"] = true, ["-Z"] = true, ["--context"] = true },
+  mv = { ["-S"] = true, ["--suffix"] = true, ["-t"] = true, ["--target-directory"] = true, ["-Z"] = true, ["--context"] = true },
+  ln = { ["-S"] = true, ["--suffix"] = true, ["-t"] = true, ["--target-directory"] = true },
+  install = { ["-S"] = true, ["--suffix"] = true, ["-t"] = true, ["--target-directory"] = true, ["-m"] = true, ["--mode"] = true, ["-o"] = true, ["--owner"] = true, ["-g"] = true, ["--group"] = true, ["-Z"] = true, ["--context"] = true },
+  truncate = { ["-s"] = true, ["--size"] = true, ["-r"] = true, ["--reference"] = true },
+  shred = { ["-n"] = true, ["--iterations"] = true, ["-s"] = true, ["--size"] = true },
+  touch = { ["-d"] = true, ["--date"] = true, ["-r"] = true, ["--reference"] = true, ["-t"] = true },
+  mkdir = { ["-m"] = true, ["--mode"] = true, ["-Z"] = true, ["--context"] = true },
+  chmod = { ["--reference"] = true },
+  chown = { ["--reference"] = true },
+  chgrp = { ["--reference"] = true },
+}
+
+-- Return ONLY actual write-target path operands for file-mutating commands (never rest[1] binary,
+-- never read-only sources on cp/ln/install/dd, never non-in-place sed/perl, never python scripts).
+local function extract_write_targets(base, rest)
+  if #rest < 2 then return nil end
+
+  if base == "dd" then
+    local out = {}
+    for j = 2, #rest do
+      local a = rest[j]
+      if a:sub(1, 3) == "of=" and #a > 3 then
+        out[#out + 1] = a:sub(4)
+      end
+    end
+    return (#out > 0) and out or nil
+  end
+
+  if base == "sed" then
+    local in_place = false
+    local has_expr = false
+    local pos = {}
+    local end_opts = false
+    local j = 2
+    while j <= #rest do
+      local a = rest[j]
+      if end_opts then
+        pos[#pos + 1] = a
+        j = j + 1
+      elseif a == "--" then
+        end_opts = true
+        j = j + 1
+      elseif a == "-i" then
+        in_place = true
+        -- BSD sed accepts `-i ''` as an empty backup suffix argument
+        if rest[j + 1] == "" then j = j + 2 else j = j + 1 end
+      elseif a:sub(1, 2) == "-i" or a == "--in-place" or a:sub(1, 11) == "--in-place=" then
+        in_place = true
+        j = j + 1
+      elseif a == "-e" or a == "--expression" or a == "-f" or a == "--file" then
+        has_expr = true
+        j = j + 2
+      elseif a:sub(1, 2) == "-e" or a:sub(1, 13) == "--expression=" or a:sub(1, 2) == "-f" or a:sub(1, 7) == "--file=" then
+        has_expr = true
+        j = j + 1
+      elseif a:sub(1, 1) == "-" and #a > 1 then
+        if a:sub(2, 2) ~= "-" and a:find("i", 2, true) then
+          in_place = true
+        end
+        j = j + 1
+      else
+        pos[#pos + 1] = a
+        j = j + 1
+      end
+    end
+    if not in_place then return nil end
+    local start_idx = has_expr and 1 or 2
+    if start_idx > #pos then return nil end
+    local out = {}
+    for k = start_idx, #pos do out[#out + 1] = pos[k] end
+    return out
+  end
+
+  if base == "perl" then
+    local in_place = false
+    local has_expr = false
+    local pos = {}
+    local end_opts = false
+    local j = 2
+    while j <= #rest do
+      local a = rest[j]
+      if end_opts then
+        pos[#pos + 1] = a
+        j = j + 1
+      elseif a == "--" then
+        end_opts = true
+        j = j + 1
+      elseif a == "-e" or a == "-E" then
+        has_expr = true
+        j = j + 2
+      elseif a == "-I" or a == "-M" or a == "-m" then
+        j = j + 2
+      elseif a:sub(1, 1) == "-" and #a > 1 then
+        local flags = a:sub(2)
+        if flags:find("i", 1, true) then in_place = true end
+        if flags:find("e", 1, true) or flags:find("E", 1, true) then
+          has_expr = true
+          -- `-pie` followed by code in the next arg
+          if flags:sub(-1) == "e" or flags:sub(-1) == "E" then
+            j = j + 1
+          end
+        end
+        j = j + 1
+      else
+        pos[#pos + 1] = a
+        j = j + 1
+      end
+    end
+    if not in_place then return nil end
+    local start_idx = has_expr and 1 or 2
+    if start_idx > #pos then return nil end
+    local out = {}
+    for k = start_idx, #pos do out[#out + 1] = pos[k] end
+    return out
+  end
+
+  if DEST_CMDS[base] then
+    local skip_map = SKIP_NEXT_FLAGS[base] or {}
+    local target_dir = nil
+    local pos = {}
+    local end_opts = false
+    local j = 2
+    while j <= #rest do
+      local a = rest[j]
+      if end_opts then
+        pos[#pos + 1] = a
+        j = j + 1
+      elseif a == "--" then
+        end_opts = true
+        j = j + 1
+      elseif a == "-t" or a == "--target-directory" then
+        target_dir = rest[j + 1]
+        j = j + 2
+      elseif a:sub(1, 19) == "--target-directory=" then
+        target_dir = a:sub(20)
+        j = j + 1
+      elseif a:sub(1, 2) == "-t" and #a > 2 then
+        target_dir = a:sub(3)
+        j = j + 1
+      elseif skip_map[a] then
+        j = j + 2
+      elseif a:sub(1, 1) == "-" and #a > 1 then
+        j = j + 1
+      else
+        pos[#pos + 1] = a
+        j = j + 1
+      end
+    end
+    local out = {}
+    if base == "mv" then
+      for _, p in ipairs(pos) do out[#out + 1] = p end
+      if target_dir and target_dir ~= "" then out[#out + 1] = target_dir end
+    else
+      if target_dir and target_dir ~= "" then
+        out[#out + 1] = target_dir
+      elseif #pos >= 1 then
+        out[#out + 1] = pos[#pos]
+      end
+    end
+    return (#out > 0) and out or nil
+  end
+
+  if DIRECT_WRITE_CMDS[base] then
+    local skip_map = SKIP_NEXT_FLAGS[base] or {}
+    local has_ref = false
+    local pos = {}
+    local end_opts = false
+    local j = 2
+    while j <= #rest do
+      local a = rest[j]
+      if end_opts then
+        pos[#pos + 1] = a
+        j = j + 1
+      elseif a == "--" then
+        end_opts = true
+        j = j + 1
+      elseif a == "--reference" then
+        has_ref = true
+        j = j + 2
+      elseif a:sub(1, 12) == "--reference=" then
+        has_ref = true
+        j = j + 1
+      elseif skip_map[a] then
+        j = j + 2
+      elseif a:sub(1, 1) == "-" and #a > 1 then
+        j = j + 1
+      else
+        pos[#pos + 1] = a
+        j = j + 1
+      end
+    end
+    local start_idx = 1
+    if (base == "chmod" or base == "chown" or base == "chgrp" or base == "chflags") and not has_ref then
+      start_idx = 2
+    end
+    if start_idx > #pos then return nil end
+    local out = {}
+    for k = start_idx, #pos do out[#out + 1] = pos[k] end
+    return out
+  end
+
+  return nil
+end
+
 local function check_inner(cmd, rules, grants, ctx, depth)
   if type(cmd) ~= "string" or cmd == "" then return nil end
   if depth > 3 then
@@ -504,10 +716,13 @@ local function check_inner(cmd, rules, grants, ctx, depth)
   local position = (ctx and ctx.position) or ""
   local now_iso = (ctx and ctx.now_iso) or ""
   local access_cfg = (ctx and ctx.access) or (ctx and type(ctx.configs) == "table" and ctx.configs["config/access.lua"]) or nil
+  local ci = rules and rules.case_insensitive == true
+  local deny_read_except = rules and rules.deny_read_except or nil
   local cmd_rules = {}
   for _, r in ipairs((rules and rules.command_rules) or {}) do cmd_rules[#cmd_rules + 1] = r end
   for _, r in ipairs((rules and rules.deny_commands) or {}) do cmd_rules[#cmd_rules + 1] = r end
-  local checked_candidates = {}
+  local checked_read = {}
+  local checked_write = {}
 
   for _, seg in ipairs(split_segments(cmd)) do
     local toks, write_targets = tokenize(seg)
@@ -517,7 +732,7 @@ local function check_inner(cmd, rules, grants, ctx, depth)
     for _, v in pairs(env) do
       if type(v) == "string" and v ~= "" then
         local norm = paths.normalize_path(v, cwd, home)
-        local hit = paths.match_any(norm, rules and rules.deny_read, home)
+        local hit = paths.match_denied(norm, rules and rules.deny_read, deny_read_except, home, ci)
         if hit then
           return {
             decision = "deny",
@@ -532,7 +747,7 @@ local function check_inner(cmd, rules, grants, ctx, depth)
     for _, wt in ipairs(write_targets) do
       if type(wt) == "string" and wt ~= "" then
         local norm = paths.normalize_path(wt, cwd, home)
-        local whit = paths.match_any(norm, rules and rules.deny_write, home)
+        local whit = paths.match_any(norm, rules and rules.deny_write, home, ci)
         if whit then
           return {
             decision = "deny",
@@ -540,7 +755,7 @@ local function check_inner(cmd, rules, grants, ctx, depth)
             reason = "shell redirection writes to protected path (" .. whit .. ")",
           }
         end
-        local rhit = paths.match_any(norm, rules and rules.deny_read, home)
+        local rhit = paths.match_denied(norm, rules and rules.deny_read, deny_read_except, home, ci)
         if rhit then
           return {
             decision = "deny",
@@ -554,6 +769,7 @@ local function check_inner(cmd, rules, grants, ctx, depth)
     local head = rest[1]
     if head then
       local base = head:match("([^/]+)$") or head
+      if ci then base = base:lower() end
 
       -- Recursively inspect `bash -c "..."`, `bash -ec "..."`, `sh -lc "..."` payloads
       if SHELLS[base] then
@@ -573,7 +789,7 @@ local function check_inner(cmd, rules, grants, ctx, depth)
       end
 
       -- Check ALL tokens (including j=1 for `< ~/.ssh/id_ed25519` redirection segments!),
-      -- key=value args, and attached short-flag paths (`-i~/.ssh/id_ed25519`)
+      -- key=value args, and attached short-flag paths (`-i~/.ssh/id_ed25519`) against deny_read.
       for j = 1, #rest do
         local arg = rest[j]
         local candidate = nil
@@ -588,13 +804,30 @@ local function check_inner(cmd, rules, grants, ctx, depth)
         elseif arg:sub(1, 1) ~= "-" then
           candidate = arg
         end
-        if candidate and candidate ~= "" and not checked_candidates[candidate] then
-          checked_candidates[candidate] = true
+        if candidate and candidate ~= "" and not checked_read[candidate] then
+          checked_read[candidate] = true
           local norm = paths.normalize_path(candidate, cwd, home)
-          local hit = paths.match_any(norm, rules and rules.deny_read, home)
+          local hit = paths.match_denied(norm, rules and rules.deny_read, deny_read_except, home, ci)
           if hit then
             return { decision = "deny", rule = "G5",
                      reason = "command references protected path (" .. hit .. ")" }
+          end
+        end
+      end
+
+      -- File-mutating commands check ONLY their actual write-target operands against deny_write
+      -- (using a separate checked_write cache so prior read segments cannot mask a later write).
+      local mut_targets = extract_write_targets(base, rest)
+      if mut_targets then
+        for _, wt in ipairs(mut_targets) do
+          if type(wt) == "string" and wt ~= "" and not checked_write[wt] then
+            checked_write[wt] = true
+            local norm = paths.normalize_path(wt, cwd, home)
+            local whit = paths.match_any(norm, rules and rules.deny_write, home, ci)
+            if whit then
+              return { decision = "deny", rule = "G21",
+                       reason = "command `" .. base .. "` modifies protected path (" .. whit .. ")" }
+            end
           end
         end
       end

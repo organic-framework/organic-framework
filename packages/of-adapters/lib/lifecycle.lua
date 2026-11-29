@@ -200,6 +200,89 @@ local function codex_home_for(account, explicit_home, home_dir)
   return expand_home_path(raw, home_dir)
 end
 
+local function claude_home_for(account, home_dir)
+  if type(account) == "string" and account ~= "" and account ~= "default" then
+    return expand_home_path("~/.claude-" .. account, home_dir)
+  end
+  return expand_home_path("~/.claude", home_dir)
+end
+
+local function json_str(s)
+  local esc = tostring(s or "")
+    :gsub("\\", "\\\\")
+    :gsub('"', '\\"')
+    :gsub("\b", "\\b")
+    :gsub("\f", "\\f")
+    :gsub("\n", "\\n")
+    :gsub("\r", "\\r")
+    :gsub("\t", "\\t")
+    :gsub("[%z\1-\31]", function(c)
+      return string.format("\\u%04x", c:byte())
+    end)
+  return '"' .. esc .. '"'
+end
+
+local function build_claude_settings(home_dir, hook_cmd, pos)
+  local h = home_dir:gsub("/+$", "")
+  local denies = {
+    "SendFeedback",
+    "ShareOnboardingGuide",
+    "PublishPlugin",
+    "Workflow",
+    "Read(/" .. h .. "/.config/of/keys/**)",
+    "Edit(/" .. h .. "/.config/of/keys/**)",
+    "Write(/" .. h .. "/.config/of/keys/**)",
+    "Read(/" .. h .. "/.config/of/service-accounts/**)",
+    "Read(/" .. h .. "/.config/op/**)",
+    "Read(/" .. h .. "/.ssh/**)",
+    "Edit(/" .. h .. "/.ssh/**)",
+    "Write(/" .. h .. "/.ssh/**)",
+    "Read(/" .. h .. "/.netrc)",
+    "Read(/" .. h .. "/.claude/.credentials.json)",
+    "Read(/" .. h .. "/.claude-*/.credentials.json)",
+    "Edit(/" .. h .. "/.claude/**)",
+    "Write(/" .. h .. "/.claude/**)",
+    "Edit(/" .. h .. "/.claude-*/**)",
+    "Write(/" .. h .. "/.claude-*/**)",
+    "Edit(/" .. h .. "/.claude.json)",
+    "Write(/" .. h .. "/.claude.json)",
+  }
+  if type(pos) == "table" and pos.provisional ~= nil then
+    denies[#denies + 1] = "Agent"
+    denies[#denies + 1] = "Task"
+    denies[#denies + 1] = "WebFetch"
+    denies[#denies + 1] = "WebSearch"
+  end
+  local deny_lines = {}
+  for i = 1, #denies do
+    deny_lines[#deny_lines + 1] = "      " .. json_str(denies[i])
+  end
+  return table.concat({
+    "{",
+    '  "hooks": {',
+    '    "PreToolUse": [',
+    "      {",
+    '        "matcher": "Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|SendFeedback|ShareOnboardingGuide|PublishPlugin|Workflow",',
+    '        "hooks": [',
+    "          {",
+    '            "type": "command",',
+    '            "command": ' .. json_str(hook_cmd) .. ",",
+    '            "timeout": 15',
+    "          }",
+    "        ]",
+    "      }",
+    "    ]",
+    "  },",
+    '  "permissions": {',
+    '    "deny": [',
+    table.concat(deny_lines, ",\n"),
+    "    ]",
+    "  }",
+    "}",
+    "",
+  }, "\n")
+end
+
 local function build_plan(mode, ctx, settings)
   ctx = type(ctx) == "table" and ctx or {}
   local org_tbl = deep_copy(ctx.org or {})
@@ -220,7 +303,7 @@ local function build_plan(mode, ctx, settings)
   local cur_holder = type(pos.holder) == "table" and pos.holder or {}
 
   -- Guard against clobbering a human-held or already-occupied position.
-  if cur_holder.kind == "human" and not force then
+  if (cur_holder.kind == "human" or cur_holder.runtime == "human") and not force then
     return {
       ok = false,
       error = "refusing to " .. mode .. " over human-held position " .. pos_name .. " (pass --force only if intentionally replacing a person)",
@@ -250,8 +333,8 @@ local function build_plan(mode, ctx, settings)
   else
     account = prev_account
   end
-  local cwd = expand_home_path(opt_str(ctx.cwd) or opt_str(cur_holder.cwd) or opt_str(ctx.project_dir) or ".", home_dir)
-  local pane = opt_str(ctx.pane) or opt_str(cur_holder.pane) or ""
+  local cwd = expand_home_path(opt_str(ctx.cwd) or opt_str(cur_holder.cwd) or opt_str(cur_holder.launch_folder) or opt_str(ctx.project_dir) or ".", home_dir)
+  local pane = opt_str(ctx.pane) or opt_str(cur_holder.pane) or opt_str(cur_holder.workplace) or ""
   local model = opt_str(ctx.model)
   local terminal_name = opt_str(ctx.terminal) or opt_str(resolved.default_terminal) or "herdr"
   local terminal_bin = opt_str(ctx.terminal_bin) or opt_str(((resolved.terminals or {})[terminal_name] or {}).binary) or ""
@@ -280,7 +363,21 @@ local function build_plan(mode, ctx, settings)
     OF_ORG = org_name,
     OF_AUTOMATION = "1",
     SSH_AUTH_SOCK = "",
+    GIT_CEILING_DIRECTORIES = home_dir,
   }
+  local email_domain = opt_str((type(ctx.adapters) == "table") and ctx.adapters.commit_email_domain or nil)
+    or opt_str(org_tbl.commit_email_domain)
+  local commit_author_name = opt_str((type(ctx.adapters) == "table") and ctx.adapters.commit_author_name or nil)
+    or opt_str(org_tbl.commit_author_name)
+  if email_domain or commit_author_name then
+    local aname = commit_author_name or pos_name
+    env.GIT_AUTHOR_NAME = aname
+    env.GIT_COMMITTER_NAME = aname
+  end
+  if email_domain then
+    env.GIT_AUTHOR_EMAIL = pos_name .. "@" .. email_domain
+    env.GIT_COMMITTER_EMAIL = pos_name .. "@" .. email_domain
+  end
   local profile_writes = {}
   local session_transfer = nil
 
@@ -324,7 +421,23 @@ local function build_plan(mode, ctx, settings)
   else
     -- claude-code (or generic harness from adapters table)
     local h = (resolved.harnesses or {})[harness_key] or { binary = runtime_short, args = {}, supports_resume = true }
-    launch_argv[#launch_argv + 1] = h.binary or "claude"
+    local is_claude = (runtime_short == "claude")
+
+    if is_claude and mode == "carry" and session_id ~= "" and prev_runtime_short == "claude" then
+      local src_home = claude_home_for(prev_account, home_dir)
+      local dst_home = claude_home_for(account, home_dir)
+      if src_home ~= dst_home then
+        session_transfer = {
+          kind = "session_tree",
+          search_dirs = { "projects", "file-history" },
+          session_id = session_id,
+          from_home = src_home,
+          to_home = dst_home,
+        }
+      end
+    end
+
+    launch_argv[#launch_argv + 1] = h.binary or runtime_short
     if session_id ~= "" then
       if allocated_session then
         launch_argv[#launch_argv + 1] = "--session-id"
@@ -334,12 +447,31 @@ local function build_plan(mode, ctx, settings)
         launch_argv[#launch_argv + 1] = session_id
       end
     end
+    if is_claude then
+      local state_dir = expand_home_path(opt_str(ctx.state_dir) or "~/.local/state/of", home_dir)
+      local hook_cmd = opt_str((type(ctx.adapters) == "table") and ctx.adapters.hook_command or nil)
+        or ("of-hook PreToolUse --project " .. shell_quote(opt_str(ctx.project_dir) or "."))
+      local settings_path = state_dir .. "/spawn/" .. pos_name .. ".settings.json"
+      launch_argv[#launch_argv + 1] = "-n"
+      launch_argv[#launch_argv + 1] = pos_name
+      launch_argv[#launch_argv + 1] = "--settings"
+      launch_argv[#launch_argv + 1] = settings_path
+      profile_writes[#profile_writes + 1] = {
+        path = settings_path,
+        mode = 384, -- 0600
+        content = build_claude_settings(home_dir, hook_cmd, pos),
+      }
+    end
     if model then
       launch_argv[#launch_argv + 1] = "--model"
       launch_argv[#launch_argv + 1] = model
     end
-    if account ~= "" and h.config_env and h.config_env ~= "" then
-      env[h.config_env] = expand_home_path("~/.claude-" .. account, home_dir)
+    if account ~= "" and account ~= "default" and h.config_env and h.config_env ~= "" then
+      if is_claude then
+        env[h.config_env] = claude_home_for(account, home_dir)
+      else
+        env[h.config_env] = expand_home_path("~/." .. runtime_short .. "-" .. account, home_dir)
+      end
     end
   end
 

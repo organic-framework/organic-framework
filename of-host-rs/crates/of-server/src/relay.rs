@@ -629,9 +629,23 @@ fn parse_base_url(url: &str) -> Result<ParsedUrl> {
         Some(i) => (&rest[..i], rest[i..].trim_end_matches('/').to_string()),
         None => (rest, String::new()),
     };
-    let (host, port) = match auth.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>()?),
-        None => (auth.to_string(), if https { 443 } else { 80 }),
+    let (host, port) = if let Some(rest_v6) = auth.strip_prefix('[') {
+        let Some((h, after)) = rest_v6.split_once(']') else {
+            return Err(anyhow!("malformed IPv6 host in URL: {url:?}"));
+        };
+        let p = if let Some(p_s) = after.strip_prefix(':') {
+            p_s.parse::<u16>()?
+        } else if after.is_empty() {
+            if https { 443 } else { 80 }
+        } else {
+            return Err(anyhow!("malformed port after IPv6 host in URL: {url:?}"));
+        };
+        (h.to_string(), p)
+    } else {
+        match auth.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse::<u16>()?),
+            None => (auth.to_string(), if https { 443 } else { 80 }),
+        }
     };
     Ok(ParsedUrl {
         https,
@@ -639,6 +653,30 @@ fn parse_base_url(url: &str) -> Result<ParsedUrl> {
         port,
         base_path: path,
     })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim_matches(|c| c == '[' || c == ']'),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn select_sandbox_proxy(target: &ParsedUrl, proxy_url: Option<&str>) -> Option<(ParsedUrl, String)> {
+    if target.https || !is_loopback_host(&target.host) {
+        return None;
+    }
+    let proxy = parse_base_url(proxy_url?).ok()?;
+    if proxy.https || !is_loopback_host(&proxy.host) {
+        return None;
+    }
+    let bare_target = target.host.trim_matches(|c| c == '[' || c == ']');
+    let uri_host = if bare_target.contains(':') {
+        format!("[{bare_target}]")
+    } else {
+        bare_target.to_string()
+    };
+    Some((proxy, format!("http://{uri_host}:{}", target.port)))
 }
 
 pub fn decode_http1_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
@@ -853,14 +891,31 @@ impl CoordHttpClient {
                     return Err(anyhow!("unsupported route {r:?}"));
                 }
             } else {
-                let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
-                if parsed.https {
-                    let conn = self.tls_connector(&parsed.host, parsed.port)?;
-                    let sni = make_server_name(&parsed.host)?;
-                    let tls = conn.connect(sni, tcp).await?;
-                    http1_exchange(tls, method, &host_hdr, &full_path, token, body_bytes.as_deref()).await?
+                // Inside a network-sandboxed runtime (`SANDBOX_RUNTIME=1`), direct loopback TCP may be blocked
+                // while a loopback HTTP proxy allows local requests. Route plain HTTP loopback calls via
+                // HTTP_PROXY/http_proxy ONLY when the proxy itself is plain HTTP on loopback.
+                let sandbox_proxy = if std::env::var("SANDBOX_RUNTIME").ok().as_deref() == Some("1") {
+                    let proxy_env = std::env::var("HTTP_PROXY")
+                        .or_else(|_| std::env::var("http_proxy"))
+                        .ok();
+                    select_sandbox_proxy(&parsed, proxy_env.as_deref())
                 } else {
-                    http1_exchange(tcp, method, &host_hdr, &full_path, token, body_bytes.as_deref()).await?
+                    None
+                };
+                if let Some((proxy, abs_uri)) = sandbox_proxy {
+                    let tcp = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
+                    let target_uri = format!("{abs_uri}{full_path}");
+                    http1_exchange(tcp, method, &host_hdr, &target_uri, token, body_bytes.as_deref()).await?
+                } else {
+                    let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
+                    if parsed.https {
+                        let conn = self.tls_connector(&parsed.host, parsed.port)?;
+                        let sni = make_server_name(&parsed.host)?;
+                        let tls = conn.connect(sni, tcp).await?;
+                        http1_exchange(tls, method, &host_hdr, &full_path, token, body_bytes.as_deref()).await?
+                    } else {
+                        http1_exchange(tcp, method, &host_hdr, &full_path, token, body_bytes.as_deref()).await?
+                    }
                 }
             };
             let val: Value = serde_json::from_slice(&resp_bytes).unwrap_or_else(|_| {
@@ -1330,6 +1385,48 @@ fn update_heartbeat(state_dir: &Path, ticks: &Arc<Mutex<HashMap<String, f64>>>, 
     );
 }
 
+/// Load pull-only positions (`<state_dir>/relay-pull-only.json`) that must never be typed into.
+/// Returns `Err` if the file exists but cannot be read or parsed (caller fails closed for safety).
+fn load_pull_only(state_dir: &Path) -> Result<HashSet<String>> {
+    let path = state_dir.join("relay-pull-only.json");
+    if !path.exists() {
+        return Ok(HashSet::new());
+    }
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let v: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let mut out = HashSet::new();
+    let arr = if let Some(a) = v.as_array() {
+        a
+    } else if let Some(a) = v.get("positions").and_then(|x| x.as_array()) {
+        a
+    } else {
+        anyhow::bail!("relay-pull-only.json must be an array or object with 'positions' array");
+    };
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.insert(trimmed.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_pull_only(pull_only: &HashSet<String>, to: &str) -> bool {
+    if pull_only.contains(to) {
+        return true;
+    }
+    if let Some((_, bare)) = to.split_once(':') {
+        if !bare.is_empty() && pull_only.contains(bare) {
+            return true;
+        }
+    }
+    false
+}
+
 async fn deliver_to_pane(
     terminal_bin: &str,
     pane: &str,
@@ -1716,11 +1813,65 @@ pub async fn run_relay(opts: RelayOpts) -> Result<()> {
                             by_to.entry(to).or_default().push(m);
                         }
 
+                        let pull_only_res = load_pull_only(&st_dir);
                         for (to, batch) in by_to {
+                            if let Err(ref e) = pull_only_res {
+                                eprintln!("of-relay-rs: malformed relay-pull-only.json, deferring {to}: {e}");
+                                for m in &batch {
+                                    let mid = m.get("msg_id").and_then(|v| v.as_str()).unwrap_or("");
+                                    let _ = client_c
+                                        .authed(
+                                            "POST",
+                                            &format!("/v1/messages/{mid}/ack"),
+                                            Some(&json!({ "status": "deferred", "retry_after": 60, "reason": "malformed relay-pull-only.json" })),
+                                            15,
+                                        )
+                                        .await;
+                                }
+                                continue;
+                            }
+                            if let Ok(ref pull_only) = pull_only_res {
+                                if is_pull_only(pull_only, &to) {
+                                    for m in &batch {
+                                        let mid = m.get("msg_id").and_then(|v| v.as_str()).unwrap_or("");
+                                        let _ = client_c
+                                            .authed(
+                                                "POST",
+                                                &format!("/v1/messages/{mid}/ack"),
+                                                Some(&json!({ "status": "deferred", "retry_after": 300, "reason": "pull-only position" })),
+                                                15,
+                                            )
+                                            .await;
+                                    }
+                                    continue;
+                                }
+                            }
                             let Some(target) = snapshot.get(&to) else {
+                                for m in &batch {
+                                    let mid = m.get("msg_id").and_then(|v| v.as_str()).unwrap_or("");
+                                    let _ = client_c
+                                        .authed(
+                                            "POST",
+                                            &format!("/v1/messages/{mid}/ack"),
+                                            Some(&json!({ "status": "deferred", "retry_after": 60, "reason": "no live holder" })),
+                                            15,
+                                        )
+                                        .await;
+                                }
                                 continue;
                             };
                             let Some(ref pane) = target.pane else {
+                                for m in &batch {
+                                    let mid = m.get("msg_id").and_then(|v| v.as_str()).unwrap_or("");
+                                    let _ = client_c
+                                        .authed(
+                                            "POST",
+                                            &format!("/v1/messages/{mid}/ack"),
+                                            Some(&json!({ "status": "deferred", "retry_after": 60, "reason": "holder has no pane" })),
+                                            15,
+                                        )
+                                        .await;
+                                }
                                 continue;
                             };
                             let joined_text = batch
@@ -2081,5 +2232,44 @@ mod tests {
         let (st2, body2) = decode_http1_response(chunked).unwrap();
         assert_eq!(st2, 200);
         assert_eq!(body2, b"{\"ok\":true}");
+    }
+
+    #[test]
+    fn pull_only_matches_qualified_and_bare_positions() {
+        let mut set = HashSet::new();
+        set.insert("acme:ops_keeper".to_string());
+        set.insert("bare_pos".to_string());
+        assert!(is_pull_only(&set, "acme:ops_keeper"));
+        assert!(!is_pull_only(&set, "other:ops_keeper"));
+        assert!(is_pull_only(&set, "acme:bare_pos"));
+        assert!(is_pull_only(&set, "other:bare_pos"));
+        assert!(is_pull_only(&set, "bare_pos"));
+        assert!(!is_pull_only(&set, "acme:unlisted"));
+    }
+
+    #[test]
+    fn sandbox_proxy_restricts_to_loopback_http_and_brackets_ipv6() {
+        let t_v4 = parse_base_url("http://127.0.0.1:18200").unwrap();
+        let t_v6 = parse_base_url("http://[::1]:18200").unwrap();
+        let t_tls = parse_base_url("https://127.0.0.1:18443").unwrap();
+        let t_remote = parse_base_url("http://192.0.2.5:18200").unwrap();
+
+        // Valid loopback HTTP proxy
+        let (p, uri) = select_sandbox_proxy(&t_v4, Some("http://127.0.0.1:3128")).unwrap();
+        assert_eq!(p.host, "127.0.0.1");
+        assert_eq!(p.port, 3128);
+        assert_eq!(uri, "http://127.0.0.1:18200");
+
+        // IPv6 target brackets host in absolute URI
+        let (p6, uri6) = select_sandbox_proxy(&t_v6, Some("http://[::1]:3128")).unwrap();
+        assert_eq!(p6.host, "::1");
+        assert_eq!(uri6, "http://[::1]:18200");
+
+        // Non-loopback proxy or HTTPS proxy must be refused
+        assert!(select_sandbox_proxy(&t_v4, Some("http://192.0.2.9:3128")).is_none());
+        assert!(select_sandbox_proxy(&t_v4, Some("https://127.0.0.1:3128")).is_none());
+        // Non-loopback or HTTPS target must not use sandbox proxy
+        assert!(select_sandbox_proxy(&t_tls, Some("http://127.0.0.1:3128")).is_none());
+        assert!(select_sandbox_proxy(&t_remote, Some("http://127.0.0.1:3128")).is_none());
     }
 }

@@ -203,7 +203,48 @@ fn resolve_server_url(org: &OrgConfig, config_dir: &Path) -> Result<String> {
             }
         }
     }
+    // Fallback for single-machine local setups where orgs.yaml omits `server:` and server.yaml defines host/port.
+    let srv_path = config_dir.join("server.yaml");
+    if let Ok(raw) = fs::read_to_string(&srv_path) {
+        if let Ok(cfg) = serde_yaml::from_str::<crate::coord_server::CoordConfig>(&raw) {
+            return Ok(server_url_from_coord_cfg(&cfg));
+        }
+    }
     bail!("no coordination server configured for org {}", org.name)
+}
+
+fn server_url_from_coord_cfg(cfg: &crate::coord_server::CoordConfig) -> String {
+    let (scheme, raw_host, port) = if let Some(ref tls) = cfg.tls {
+        if tls.cert.is_some() || tls.port.is_some() {
+            (
+                "https",
+                tls.host
+                    .clone()
+                    .or_else(|| cfg.host.clone())
+                    .unwrap_or_else(|| "127.0.0.1".into()),
+                tls.port.or(cfg.port).unwrap_or(18200),
+            )
+        } else {
+            (
+                "http",
+                cfg.host.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                cfg.port.unwrap_or(18200),
+            )
+        }
+    } else {
+        (
+            "http",
+            cfg.host.clone().unwrap_or_else(|| "127.0.0.1".into()),
+            cfg.port.unwrap_or(18200),
+        )
+    };
+    let host = match raw_host.trim() {
+        "" | "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" | "[::]" => "[::1]".to_string(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+        h => h.to_string(),
+    };
+    format!("{scheme}://{host}:{port}")
 }
 
 fn is_inactive_status(status: &str) -> bool {
@@ -962,6 +1003,7 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
 pub struct AsksArgs {
     pub chat: bool,
     pub all: bool,
+    pub json: bool,
     pub org: Option<String>,
 }
 
@@ -1061,6 +1103,77 @@ pub fn cmd_asks(args: AsksArgs) -> Result<()> {
         return Ok(());
     }
 
+    if args.json {
+        let (sql, bind_org): (&str, Option<&str>) = match (args.all, args.org.as_deref()) {
+            (true, Some(o)) => (
+                "SELECT event_id, COALESCE(json_extract(ask, '$.ref'), substr(event_id, -8)), COALESCE(position, ''), \
+                 COALESCE(state, ''), COALESCE(to_, ''), ts, COALESCE(text, ''), COALESCE(org, ''), COALESCE(kind, ''), ask \
+                 FROM view_asks WHERE org = ?1 ORDER BY ts DESC LIMIT 200",
+                Some(o),
+            ),
+            (true, None) => (
+                "SELECT event_id, COALESCE(json_extract(ask, '$.ref'), substr(event_id, -8)), COALESCE(position, ''), \
+                 COALESCE(state, ''), COALESCE(to_, ''), ts, COALESCE(text, ''), COALESCE(org, ''), COALESCE(kind, ''), ask \
+                 FROM view_asks ORDER BY ts DESC LIMIT 200",
+                None,
+            ),
+            (false, Some(o)) => (
+                "SELECT event_id, COALESCE(json_extract(ask, '$.ref'), substr(event_id, -8)), COALESCE(position, ''), \
+                 COALESCE(state, ''), COALESCE(to_, ''), ts, COALESCE(text, ''), COALESCE(org, ''), COALESCE(kind, ''), ask \
+                 FROM view_asks WHERE state IN ('open', 'escalated', 'claimed') AND org = ?1 ORDER BY ts ASC",
+                Some(o),
+            ),
+            (false, None) => (
+                "SELECT event_id, COALESCE(json_extract(ask, '$.ref'), substr(event_id, -8)), COALESCE(position, ''), \
+                 COALESCE(state, ''), COALESCE(to_, ''), ts, COALESCE(text, ''), COALESCE(org, ''), COALESCE(kind, ''), ask \
+                 FROM view_asks WHERE state IN ('open', 'escalated', 'claimed') ORDER BY ts ASC",
+                None,
+            ),
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        };
+        let collected: Vec<_> = if let Some(o) = bind_org {
+            stmt.query_map(params![o], map_row)?.flatten().collect()
+        } else {
+            stmt.query_map([], map_row)?.flatten().collect()
+        };
+        let mut out = Vec::new();
+        for (eid, card_ref, pos, st, to, ts, text, row_org, kind, ask_s) in collected {
+            let mut item: Value = ask_s
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .filter(|v: &Value| v.is_object())
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = item.as_object_mut() {
+                obj.entry("event_id").or_insert_with(|| Value::String(eid));
+                obj.entry("ref").or_insert_with(|| Value::String(card_ref));
+                obj.entry("position").or_insert_with(|| Value::String(pos));
+                obj.entry("state").or_insert_with(|| Value::String(st));
+                obj.entry("to").or_insert_with(|| Value::String(to));
+                obj.entry("ts").or_insert_with(|| Value::String(ts));
+                obj.entry("text").or_insert_with(|| Value::String(text));
+                obj.entry("org").or_insert_with(|| Value::String(row_org));
+                obj.entry("kind").or_insert_with(|| Value::String(kind));
+            }
+            out.push(item);
+        }
+        outln(&serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
     let sql = if args.all {
         "SELECT COALESCE(json_extract(ask, '$.ref'), substr(event_id, -8)), COALESCE(position, ''), \
          COALESCE(state, ''), COALESCE(to_, ''), ts, substr(COALESCE(text, ''), 1, 100), COALESCE(org, '') \
@@ -1107,15 +1220,71 @@ pub struct SendArgs {
     pub from: Option<String>,
     pub reply_to: Option<String>,
     pub fyi: bool,
+    pub urgent: bool,
     pub org: Option<String>,
     pub allow_inactive: bool,
+}
+
+fn check_send_from_spoof(
+    automation: bool,
+    held_pos: Option<&str>,
+    held_org: Option<&str>,
+    default_org: &str,
+    explicit_from: Option<&str>,
+) -> Result<()> {
+    if automation {
+        return Ok(());
+    }
+    let Some(held_raw) = held_pos else {
+        return Ok(());
+    };
+    let held = held_raw.trim();
+    if held.is_empty() {
+        return Ok(());
+    }
+    let Some(explicit) = explicit_from else {
+        return Ok(());
+    };
+    let want = explicit.trim();
+    if want.is_empty() {
+        return Ok(());
+    }
+    let (want_org, want_bare) = match want.split_once(':') {
+        Some((o, p)) => (Some(o.trim()), p.trim()),
+        None => (None, want),
+    };
+    let (held_pref_org, held_bare) = match held.split_once(':') {
+        Some((o, p)) => (Some(o.trim()), p.trim()),
+        None => (None, held),
+    };
+    let eff_held_org = held_pref_org
+        .filter(|s| !s.is_empty())
+        .or_else(|| held_org.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(default_org);
+    let org_mismatch = want_org.is_some_and(|wo| !wo.is_empty() && wo != eff_held_org);
+    if (!want_bare.is_empty() && want_bare != held_bare) || org_mismatch {
+        bail!("refusing --from {explicit:?}: calling session holds position {held:?}");
+    }
+    Ok(())
 }
 
 pub async fn cmd_send(args: SendArgs) -> Result<()> {
     let config_dir = default_config_dir();
     let state_dir = default_state_dir();
     let org = resolve_org(&config_dir, args.org.as_deref())?;
+    // Refuse `--from` spoofing when called interactively inside an agent session holding a position.
+    let automation = std::env::var("OF_AUTOMATION").ok().as_deref() == Some("1");
+    let held_pos = std::env::var("OF_POSITION").ok();
+    let held_org = std::env::var("OF_ORG").ok();
+    check_send_from_spoof(
+        automation,
+        held_pos.as_deref(),
+        held_org.as_deref(),
+        &org.name,
+        args.from.as_deref(),
+    )?;
     let from_pos = resolve_position(args.from.as_deref())?;
+    let _ = args.urgent; // deprecated compatibility flag; ordinary sends use the same timing
     let machine_id = load_machine_id(&state_dir);
     let server_url = resolve_server_url(&org, &config_dir)?;
     let client = CoordHttpClient::new(server_url, config_dir.clone(), state_dir, machine_id);
@@ -2822,5 +2991,37 @@ mod tests {
         assert!(ops_table.contains("*write*, *delete*"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn server_url_fallback_handles_wildcard_ipv6_and_tls() {
+        let cfg_v4: crate::coord_server::CoordConfig =
+            serde_yaml::from_str("host: 0.0.0.0\nport: 18201\n").unwrap();
+        assert_eq!(server_url_from_coord_cfg(&cfg_v4), "http://127.0.0.1:18201");
+
+        let cfg_v6: crate::coord_server::CoordConfig =
+            serde_yaml::from_str("host: '::'\nport: 18202\n").unwrap();
+        assert_eq!(server_url_from_coord_cfg(&cfg_v6), "http://[::1]:18202");
+
+        let cfg_tls: crate::coord_server::CoordConfig = serde_yaml::from_str(
+            "host: 0.0.0.0\nport: 18200\ntls:\n  host: 127.0.0.1\n  port: 18443\n  cert: /tmp/c.pem\n",
+        )
+        .unwrap();
+        assert_eq!(server_url_from_coord_cfg(&cfg_tls), "https://127.0.0.1:18443");
+    }
+
+    #[test]
+    fn send_from_spoof_checks_org_and_position_while_allowing_automation() {
+        // Different position refused
+        assert!(check_send_from_spoof(false, Some("ops_keeper"), Some("acme"), "acme", Some("other_pos")).is_err());
+        // Different org prefix refused even when bare position matches
+        assert!(check_send_from_spoof(false, Some("ops_keeper"), Some("acme"), "acme", Some("other_org:ops_keeper")).is_err());
+        // Same org + same position allowed
+        assert!(check_send_from_spoof(false, Some("ops_keeper"), Some("acme"), "acme", Some("acme:ops_keeper")).is_ok());
+        assert!(check_send_from_spoof(false, Some("ops_keeper"), Some("acme"), "acme", Some("ops_keeper")).is_ok());
+        // Automation bypasses interactive spoof guard
+        assert!(check_send_from_spoof(true, Some("ops_keeper"), Some("acme"), "acme", Some("other_pos")).is_ok());
+        // Unset OF_POSITION allowed
+        assert!(check_send_from_spoof(false, None, None, "acme", Some("other_pos")).is_ok());
     }
 }

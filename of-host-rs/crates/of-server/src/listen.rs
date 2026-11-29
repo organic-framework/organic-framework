@@ -1004,7 +1004,7 @@ fn run_job_child(spec: &JobSpec, state_dir: &Path) -> Result<i32> {
     if spec.cmd.is_empty() {
         return Ok(0);
     }
-    // Optional non-overlapping lock check using O_CREAT + flock via simple pidfile/flock
+    // Optional non-overlapping lock check using flock(2) LOCK_EX | LOCK_NB.
     let _lock_guard = if let Some(ref lf) = spec.lock_file {
         let lp = if Path::new(lf).is_absolute() {
             PathBuf::from(lf)
@@ -1016,6 +1016,23 @@ fn run_job_child(spec: &JobSpec, state_dir: &Path) -> Result<i32> {
             .create(true)
             .mode(0o600)
             .open(&lp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            const LOCK_EX: i32 = 2;
+            const LOCK_NB: i32 = 4;
+            if unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    // Another instance holds the lock; skip cleanly without overlap.
+                    return Ok(0);
+                }
+                return Err(err).with_context(|| format!("flock {}", lp.display()));
+            }
+        }
         Some(f)
     } else {
         None
@@ -1203,7 +1220,7 @@ fn run_screen_check(conn: &Connection, sc: &ScreenCheckSpec) -> Result<()> {
             continue;
         }
         let Ok(scr_out) = Command::new(&sc.terminal_bin)
-            .args(["pane", "read", pane, "--source", "visible", "--lines", "40"])
+            .args(["pane", "read", pane, "--source", "recent", "--lines", "40"])
             .env("OF_AUTOMATION", "1")
             .env("SSH_AUTH_SOCK", "")
             .output()
