@@ -471,6 +471,17 @@ enum DoorCmd {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
+    /// List Doors, profiles, and allowlisted host aliases assigned to a position (zero secrets)
+    List {
+        #[arg(long)]
+        position: Option<String>,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1522,6 +1533,17 @@ async fn run_door_cmd(sub: DoorCmd) -> Result<()> {
                 Err(anyhow!("door bridge is supported on Unix platforms only"))
             }
         }
+        DoorCmd::List {
+            position,
+            org,
+            project,
+            json,
+        } => of_server::cli_ops::cmd_door_list(of_server::cli_ops::DoorListArgs {
+            position,
+            org,
+            project,
+            json,
+        }),
     }
 }
 
@@ -1959,5 +1981,39 @@ mod tests {
         .unwrap();
         assert_eq!(name_p, "local-pkg");
         assert!(matches!(decl_p, of_bench::BenchPackageDecl::Local { .. }));
+    }
+
+    #[test]
+    fn cli_parses_door_list_flags() {
+        let parsed = Cli::try_parse_from([
+            "of-rs",
+            "door",
+            "list",
+            "--position",
+            "ops_operator",
+            "--org",
+            "acme",
+            "--project",
+            "/tmp/org",
+            "--json",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            Cmd::Door {
+                sub:
+                    DoorCmd::List {
+                        position,
+                        org,
+                        project,
+                        json,
+                    },
+            } => {
+                assert_eq!(position.as_deref(), Some("ops_operator"));
+                assert_eq!(org.as_deref(), Some("acme"));
+                assert_eq!(project, Some(PathBuf::from("/tmp/org")));
+                assert!(json);
+            }
+            _ => panic!("expected DoorCmd::List"),
+        }
     }
 }

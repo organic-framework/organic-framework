@@ -10,9 +10,9 @@ use crate::relay::{neutralize_mentions, CoordHttpClient};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, OpenFlags};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -1815,6 +1815,428 @@ pub async fn send_msg_via_coord(
         .to_string())
 }
 
+#[derive(Debug, Clone)]
+pub struct DoorListArgs {
+    pub position: Option<String>,
+    pub org: Option<String>,
+    pub project: Option<PathBuf>,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DoorProfileSummary {
+    pub name: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_user: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hosts: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_tools: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deny_tools: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub verbs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DoorSummary {
+    pub door: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+    pub profiles: Vec<DoorProfileSummary>,
+    pub invoke: String,
+}
+
+fn find_locked_doors(lock_packages: &Value) -> Option<&serde_json::Map<String, Value>> {
+    let pkgs = lock_packages.as_object()?;
+    for entry in pkgs.values() {
+        if let Some(doors) = entry
+            .get("configs")
+            .and_then(|c| c.get("config/access.lua"))
+            .and_then(|item| item.get("values"))
+            .and_then(|vals| vals.get("doors"))
+            .and_then(|d| d.as_object())
+        {
+            return Some(doors);
+        }
+    }
+    for entry in pkgs.values() {
+        if let Some(configs) = entry.get("configs").and_then(|c| c.as_object()) {
+            for item in configs.values() {
+                if let Some(doors) = item
+                    .get("values")
+                    .and_then(|vals| vals.get("doors"))
+                    .and_then(|d| d.as_object())
+                {
+                    return Some(doors);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn str_list_matches_position(val: Option<&Value>, position: &str) -> bool {
+    val.and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .any(|s| s == position || s == "*")
+        })
+        .unwrap_or(false)
+}
+
+fn extract_string_vec(val: Option<&Value>) -> Vec<String> {
+    val.and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_profile_hosts(profile: &Value, default_user: Option<&str>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let format_target = |raw: &str| -> String {
+        let t = raw.trim();
+        if t.contains('@') {
+            t.to_string()
+        } else if let Some(u) = default_user {
+            format!("{u}@{t}")
+        } else {
+            t.to_string()
+        }
+    };
+    if let Some(map) = profile.get("hosts").and_then(|v| v.as_object()) {
+        for (alias, target_val) in map {
+            if let Some(target) = target_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.insert(alias.clone(), format_target(target));
+            }
+        }
+    } else if let Some(arr) = profile.get("hosts").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(h) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.insert(h.to_string(), format_target(h));
+            }
+        }
+    }
+    out
+}
+
+fn build_profile_summary(
+    name: &str,
+    profile: &Value,
+    default_profile_name: Option<&str>,
+) -> DoorProfileSummary {
+    let is_default = profile.get("default").and_then(|v| v.as_bool()) == Some(true)
+        || default_profile_name == Some(name);
+    let default_user = profile
+        .get("default_user")
+        .or_else(|| profile.get("user"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let hosts = extract_profile_hosts(profile, default_user.as_deref());
+    DoorProfileSummary {
+        name: name.to_string(),
+        default: is_default,
+        default_user,
+        hosts,
+        allow_tools: extract_string_vec(profile.get("allow_tools")),
+        deny_tools: extract_string_vec(profile.get("deny_tools")),
+        channels: extract_string_vec(profile.get("channels")),
+        verbs: extract_string_vec(profile.get("verbs")),
+    }
+}
+
+fn door_invoke_hint(door_name: &str, kind: &str, door_val: &Value) -> String {
+    if kind == "ssh_door" || kind == "exec_door" {
+        return format!(
+            "of-rs door exec {door_name} <host> -- <cmd> | of-rs door ssh {door_name} <host> <cmd>"
+        );
+    }
+    if kind == "mcp_door" || kind == "mcp_http" {
+        return "configured MCP server endpoint (scoped by profile)".to_string();
+    }
+    if kind == "http_proxy" || door_val.get("upstream_host").is_some() {
+        return "configured proxy client config (loopback door)".to_string();
+    }
+    if kind == "jwt_exchange_rs256"
+        || kind.ends_with("_app")
+        || kind.contains("token")
+        || door_val.get("credential_host").is_some()
+        || door_val.get("exchange_host").is_some()
+    {
+        return format!(
+            "of-rs door credential {door_name} | of-rs door env {door_name} <ENV_VAR> -- <cmd>"
+        );
+    }
+    if door_val.get("url").is_some() || door_val.get("bind").is_some() {
+        return "configured HTTP door endpoint (scoped by profile)".to_string();
+    }
+    format!("door '{door_name}' ({kind})")
+}
+
+/// Extract non-secret metadata for all Doors accessible to `position` from locked `Benchfile.lock`
+/// packages (`position = None` shows default doors/profiles only; `position = Some("*")` shows all).
+pub fn collect_doors_from_lock(lock_packages: &Value, position: Option<&str>) -> Vec<DoorSummary> {
+    let Some(doors) = find_locked_doors(lock_packages) else {
+        return Vec::new();
+    };
+    let pos_filter = position.map(str::trim).filter(|s| !s.is_empty());
+    let show_all = pos_filter == Some("*");
+
+    let mut door_names: Vec<&String> = doors.keys().collect();
+    door_names.sort();
+
+    let mut summaries = Vec::new();
+    for door_name in door_names {
+        let Some(door_val) = doors.get(door_name) else {
+            continue;
+        };
+        if !door_val.is_object() {
+            continue;
+        }
+        let kind = door_val
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let door_default = door_val.get("default").and_then(|v| v.as_bool()) == Some(true);
+        let default_profile_name = door_val.get("default_profile").and_then(|v| v.as_str());
+        let door_matches_pos = match pos_filter {
+            None => false,
+            Some("*") => true,
+            Some(pos) => {
+                str_list_matches_position(door_val.get("positions"), pos)
+                    || str_list_matches_position(door_val.get("identities"), pos)
+            }
+        };
+
+        // Normalize profiles (map or array) into sorted (name, value) entries.
+        let mut raw_profiles: Vec<(String, &Value)> = Vec::new();
+        if let Some(pmap) = door_val.get("profiles").and_then(|v| v.as_object()) {
+            for (pk, pv) in pmap {
+                if pv.is_object() {
+                    raw_profiles.push((pk.clone(), pv));
+                }
+            }
+            raw_profiles.sort_by(|a, b| a.0.cmp(&b.0));
+        } else if let Some(parr) = door_val.get("profiles").and_then(|v| v.as_array()) {
+            for pv in parr {
+                if let Some(pk) = pv.get("name").and_then(|v| v.as_str()) {
+                    raw_profiles.push((pk.to_string(), pv));
+                }
+            }
+            raw_profiles.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+
+        let matched_profiles: Vec<DoorProfileSummary> = if raw_profiles.is_empty() {
+            Vec::new()
+        } else if show_all {
+            raw_profiles
+                .iter()
+                .map(|(pk, pv)| build_profile_summary(pk, pv, default_profile_name))
+                .collect()
+        } else if let Some(pos) = pos_filter {
+            let mut explicit = Vec::new();
+            let mut defaults = Vec::new();
+            for (pk, pv) in &raw_profiles {
+                let p_default = pv.get("default").and_then(|v| v.as_bool()) == Some(true)
+                    || default_profile_name == Some(pk.as_str());
+                let p_explicit = str_list_matches_position(pv.get("positions"), pos)
+                    || str_list_matches_position(pv.get("identities"), pos);
+                if p_explicit {
+                    explicit.push(build_profile_summary(pk, pv, default_profile_name));
+                } else if p_default {
+                    defaults.push(build_profile_summary(pk, pv, default_profile_name));
+                }
+            }
+            if !explicit.is_empty() {
+                explicit
+            } else {
+                defaults
+            }
+        } else {
+            raw_profiles
+                .iter()
+                .filter(|(pk, pv)| {
+                    pv.get("default").and_then(|v| v.as_bool()) == Some(true)
+                        || default_profile_name == Some(pk.as_str())
+                })
+                .map(|(pk, pv)| build_profile_summary(pk, pv, default_profile_name))
+                .collect()
+        };
+
+        let door_included = if raw_profiles.is_empty() {
+            show_all || door_default || door_matches_pos
+        } else {
+            !matched_profiles.is_empty() || show_all || door_default || door_matches_pos
+        };
+        if !door_included {
+            continue;
+        }
+
+        let invoke = door_invoke_hint(door_name, &kind, door_val);
+        summaries.push(DoorSummary {
+            door: door_name.clone(),
+            kind,
+            default: door_default,
+            profiles: matched_profiles,
+            invoke,
+        });
+    }
+
+    summaries
+}
+
+pub fn format_door_list_table(position: Option<&str>, doors: &[DoorSummary]) -> String {
+    let pos_label = match position.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("*") => "* (all)".to_string(),
+        Some(p) => p.to_string(),
+        None => "(default only)".to_string(),
+    };
+    if doors.is_empty() {
+        return format!("No doors assigned for position: {pos_label}");
+    }
+
+    let mut w_door = "DOOR".len();
+    let mut w_kind = "KIND".len();
+    let mut w_prof = "PROFILE".len();
+    for d in doors {
+        w_door = w_door.max(d.door.len());
+        w_kind = w_kind.max(d.kind.len());
+        if d.profiles.is_empty() {
+            let p = if d.default { "(default)" } else { "-" };
+            w_prof = w_prof.max(p.len());
+        } else {
+            for p in &d.profiles {
+                w_prof = w_prof.max(p.name.len());
+            }
+        }
+    }
+
+    let indent = " ".repeat(w_door + 2 + w_kind + 2 + w_prof + 2);
+    let mut lines = Vec::new();
+    lines.push(format!("Doors for position: {pos_label}"));
+    lines.push(String::new());
+    lines.push(format!(
+        "{:<w_door$}  {:<w_kind$}  {:<w_prof$}  DETAILS",
+        "DOOR", "KIND", "PROFILE"
+    ));
+
+    for d in doors {
+        if d.profiles.is_empty() {
+            let p_col = if d.default { "(default)" } else { "-" };
+            lines.push(format!(
+                "{:<w_door$}  {:<w_kind$}  {:<w_prof$}  invoke: {}",
+                d.door, d.kind, p_col, d.invoke
+            ));
+            continue;
+        }
+        let last_idx = d.profiles.len().saturating_sub(1);
+        for (idx, p) in d.profiles.iter().enumerate() {
+            let d_col = if idx == 0 { d.door.as_str() } else { "" };
+            let k_col = if idx == 0 { d.kind.as_str() } else { "" };
+            let mut details: Vec<String> = Vec::new();
+            if !p.allow_tools.is_empty() {
+                details.push(format!("allow_tools: {}", p.allow_tools.join(", ")));
+            }
+            if !p.deny_tools.is_empty() {
+                details.push(format!("deny_tools: {}", p.deny_tools.join(", ")));
+            }
+            if !p.channels.is_empty() {
+                details.push(format!("channels: {}", p.channels.join(", ")));
+            }
+            if !p.verbs.is_empty() {
+                details.push(format!("verbs: {}", p.verbs.join(", ")));
+            }
+            if !p.hosts.is_empty() {
+                details.push("hosts:".to_string());
+                for (alias, target) in &p.hosts {
+                    details.push(format!("  {alias} -> {target}"));
+                }
+            }
+            if idx == last_idx || details.is_empty() {
+                details.push(format!("invoke: {}", d.invoke));
+            }
+
+            let first = details.first().map(String::as_str).unwrap_or("");
+            lines.push(format!(
+                "{:<w_door$}  {:<w_kind$}  {:<w_prof$}  {first}",
+                d_col, k_col, p.name
+            ));
+            for extra in details.iter().skip(1) {
+                lines.push(format!("{indent}{extra}"));
+            }
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// Native `of-rs door list`: inspect locked `Benchfile.lock` doors for a position without secrets.
+pub fn cmd_door_list(args: DoorListArgs) -> Result<()> {
+    let position = args
+        .position
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            std::env::var("OF_POSITION")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let project = match args.project {
+        Some(p) => p,
+        None => match resolve_org(&default_config_dir(), args.org.as_deref()) {
+            Ok(org) => {
+                let p = org.path.as_deref().ok_or_else(|| {
+                    anyhow!(
+                        "organization {:?} has no path in orgs.yaml; pass --project <dir>",
+                        org.name
+                    )
+                })?;
+                expand_home(p)
+            }
+            Err(e) => {
+                if args.org.is_none() && Path::new("Benchfile.lock").is_file() {
+                    PathBuf::from(".")
+                } else {
+                    return Err(e);
+                }
+            }
+        },
+    };
+
+    let lock_packages = of_lua_core::read_lock(&project)
+        .with_context(|| format!("failed to load Benchfile.lock in {}", project.display()))?;
+    let doors = collect_doors_from_lock(&lock_packages, position.as_deref());
+
+    if args.json {
+        let out = json!({
+            "position": position,
+            "doors": doors,
+        });
+        outln(&serde_json::to_string_pretty(&out)?);
+    } else {
+        outln(&format_door_list_table(position.as_deref(), &doors));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2202,5 +2624,203 @@ mod tests {
             None,
         );
         assert_eq!(pl_due_none["due"], Value::Null);
+    }
+
+    #[test]
+    fn door_list_scopes_positions_formats_hosts_and_redacts_all_secrets() {
+        let tmp = std::env::temp_dir().join(format!("of-door-list-test-{}", Uuid::now_v7()));
+        fs::create_dir_all(&tmp).unwrap();
+        let lock_doc = json!({
+            "lockfile": 1,
+            "packages": {
+                "access-pkg": {
+                    "configs": {
+                        "config/access.lua": {
+                            "values": {
+                                "doors": {
+                                    "exec-ops": {
+                                        "kind": "ssh_door",
+                                        "known_hosts_file": "/srv/secrets/known_hosts",
+                                        "profiles": {
+                                            "node-ops": {
+                                                "positions": ["node_operator"],
+                                                "default_user": "root",
+                                                "identity_file": "/srv/secrets/node_ops_ed25519",
+                                                "hosts": {
+                                                    "edge-eu": "root@192.0.2.8",
+                                                    "edge-us": "ops@192.0.2.7"
+                                                }
+                                            },
+                                            "gw-admin": {
+                                                "positions": ["net_admin"],
+                                                "default_user": "root",
+                                                "identity_file": "/srv/secrets/gw_admin_ed25519",
+                                                "hosts": {
+                                                    "gw-1": "198.51.100.1"
+                                                }
+                                            }
+                                        }
+                                    },
+                                    "ssh-ro": {
+                                        "kind": "exec_door",
+                                        "profiles": {
+                                            "hosts-ro": {
+                                                "positions": ["node_operator"],
+                                                "default_user": "readonly",
+                                                "identity_file": "/srv/secrets/ro_key",
+                                                "hosts": {
+                                                    "edge-eu": "192.0.2.8"
+                                                }
+                                            }
+                                        }
+                                    },
+                                    "cluster": {
+                                        "kind": "http_proxy",
+                                        "upstream_host": "203.0.113.1",
+                                        "default_profile": "cluster-ro",
+                                        "profiles": {
+                                            "cluster-ro": {
+                                                "default": true,
+                                                "kubeconfig": "/srv/secrets/cluster-ro.kubeconfig",
+                                                "positions": ["node_operator"]
+                                            },
+                                            "cluster-admin": {
+                                                "kubeconfig": "/srv/secrets/cluster-admin.kubeconfig",
+                                                "positions": ["cluster_keeper"]
+                                            }
+                                        }
+                                    },
+                                    "metrics": {
+                                        "kind": "mcp_door",
+                                        "default_profile": "metrics-ro",
+                                        "headers_json_file": "/srv/secrets/metrics-headers.json",
+                                        "headers_helper_cmd": "/srv/secrets/metrics-helper.sh",
+                                        "profiles": {
+                                            "metrics-ro": {
+                                                "default": true,
+                                                "deny_tools": ["*write*", "*delete*"]
+                                            }
+                                        }
+                                    },
+                                    "vault-mcp": {
+                                        "kind": "mcp_door",
+                                        "oauth_file": "/srv/secrets/vault-oauth.json",
+                                        "bearer_token_file": "/srv/secrets/vault.token",
+                                        "token": "raw-secret-token-value",
+                                        "secret": "top-secret-value",
+                                        "profiles": {
+                                            "vault-ops": {
+                                                "positions": ["sec_keeper"],
+                                                "allow_tools": ["read_entry"],
+                                                "deny_tools": ["*delete*"]
+                                            }
+                                        }
+                                    },
+                                    "vcs-token": {
+                                        "kind": "jwt_exchange_rs256",
+                                        "default": true,
+                                        "pem_path": "/srv/secrets/vcs-app.pem",
+                                        "token_helper_cmd": "/srv/secrets/token-helper.sh",
+                                        "credential_host": "git.example.org"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        fs::write(tmp.join("Benchfile.lock"), lock_doc.to_string()).unwrap();
+
+        let lock_pkgs = of_lua_core::read_lock(&tmp).unwrap();
+
+        // 1. Authorized position sees ONLY its matching doors, profiles, and host aliases
+        let ops_doors = collect_doors_from_lock(&lock_pkgs, Some("node_operator"));
+        let ops_names: Vec<&str> = ops_doors.iter().map(|d| d.door.as_str()).collect();
+        assert_eq!(
+            ops_names,
+            vec!["cluster", "exec-ops", "metrics", "ssh-ro", "vcs-token"]
+        );
+
+        let exec_ops = ops_doors.iter().find(|d| d.door == "exec-ops").unwrap();
+        assert_eq!(exec_ops.profiles.len(), 1);
+        assert_eq!(exec_ops.profiles[0].name, "node-ops");
+        assert_eq!(
+            exec_ops.profiles[0].hosts.get("edge-eu").map(String::as_str),
+            Some("root@192.0.2.8")
+        );
+        assert_eq!(
+            exec_ops.profiles[0].hosts.get("edge-us").map(String::as_str),
+            Some("ops@192.0.2.7")
+        );
+
+        let ssh_ro = ops_doors.iter().find(|d| d.door == "ssh-ro").unwrap();
+        assert_eq!(ssh_ro.profiles[0].name, "hosts-ro");
+        assert_eq!(
+            ssh_ro.profiles[0].hosts.get("edge-eu").map(String::as_str),
+            Some("readonly@192.0.2.8")
+        );
+
+        // 2. Unauthorized position sees ONLY default doors/profiles (no restricted profiles)
+        let unauth_doors = collect_doors_from_lock(&lock_pkgs, Some("guest_viewer"));
+        let unauth_names: Vec<&str> = unauth_doors.iter().map(|d| d.door.as_str()).collect();
+        assert_eq!(unauth_names, vec!["cluster", "metrics", "vcs-token"]);
+        assert_eq!(
+            unauth_doors.iter().find(|d| d.door == "cluster").unwrap().profiles[0].name,
+            "cluster-ro"
+        );
+
+        // Empty position also shows defaults only
+        let default_only = collect_doors_from_lock(&lock_pkgs, None);
+        let default_names: Vec<&str> = default_only.iter().map(|d| d.door.as_str()).collect();
+        assert_eq!(default_names, vec!["cluster", "metrics", "vcs-token"]);
+
+        // Wildcard "*" shows every door and every profile
+        let all_doors = collect_doors_from_lock(&lock_pkgs, Some("*"));
+        let all_names: Vec<&str> = all_doors.iter().map(|d| d.door.as_str()).collect();
+        assert_eq!(
+            all_names,
+            vec!["cluster", "exec-ops", "metrics", "ssh-ro", "vault-mcp", "vcs-token"]
+        );
+        assert_eq!(
+            all_doors.iter().find(|d| d.door == "exec-ops").unwrap().profiles.len(),
+            2
+        );
+
+        // 3. Secret and credential paths/values MUST NEVER appear in JSON or table output
+        let json_out = serde_json::to_string_pretty(&all_doors).unwrap();
+        let table_out = format_door_list_table(Some("*"), &all_doors);
+        let combined = format!("{json_out}\n{table_out}");
+        for forbidden in [
+            "identity_file",
+            "pem_path",
+            "kubeconfig",
+            "known_hosts",
+            "headers_json_file",
+            "headers_helper_cmd",
+            "token_helper_cmd",
+            "oauth_file",
+            "bearer_token_file",
+            "/srv/secrets/",
+            "node_ops_ed25519",
+            "gw_admin_ed25519",
+            "vcs-app.pem",
+            "raw-secret-token-value",
+            "top-secret-value",
+        ] {
+            assert!(
+                !combined.contains(forbidden),
+                "door list output leaked forbidden secret/path substring: {forbidden}"
+            );
+        }
+
+        // Table output contains human-readable host mappings and invoke hints
+        let ops_table = format_door_list_table(Some("node_operator"), &ops_doors);
+        assert!(ops_table.contains("edge-eu -> root@192.0.2.8"));
+        assert!(ops_table.contains("edge-eu -> readonly@192.0.2.8"));
+        assert!(ops_table.contains("of-rs door exec exec-ops"));
+        assert!(ops_table.contains("*write*, *delete*"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
