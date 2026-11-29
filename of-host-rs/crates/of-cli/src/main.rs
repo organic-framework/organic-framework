@@ -343,7 +343,7 @@ enum HotCliCmd {
         #[arg(long)]
         force: bool,
     },
-    /// File a decision card with monotonic ref minted on the coordination server
+    /// File a decision card with monotonic ref minted on the coordination server (or amend an open card with --amend)
     Ask {
         text: String,
         #[arg(long)]
@@ -360,7 +360,13 @@ enum HotCliCmd {
         due: Option<String>,
         #[arg(long)]
         org: Option<String>,
-        /// Allow filing an ask to a parked or closed position
+        /// Amend an existing open ask by card ref or event id instead of filing a new card
+        #[arg(long)]
+        amend: Option<String>,
+        /// Optional reason recorded when amending an ask
+        #[arg(long)]
+        reason: Option<String>,
+        /// Allow filing an ask to an inactive or external-boundary position
         #[arg(long = "allow-inactive", alias = "allow-parked")]
         allow_inactive: bool,
     },
@@ -1071,6 +1077,8 @@ async fn main() -> Result<()> {
                 tags,
                 due,
                 org,
+                amend,
+                reason,
                 allow_inactive,
             } => {
                 of_server::cli_ops::cmd_ask(of_server::cli_ops::AskArgs {
@@ -1082,6 +1090,8 @@ async fn main() -> Result<()> {
                     tags,
                     due,
                     org,
+                    amend,
+                    reason,
                     allow_inactive,
                 })
                 .await?

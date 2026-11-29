@@ -75,6 +75,8 @@ pub struct PositionSpec {
     pub aliases: Vec<String>,
     pub status: String,
     pub redirect_to: String,
+    pub boundary: String,
+    pub ops_counterpart: String,
 }
 
 #[derive(Debug, Clone)]
@@ -297,7 +299,7 @@ pub fn bind_holders(
     // Pass 2: label fallback for unbound agent positions on this machine
     // (e.g. fresh or restarted panes before the harness reports a session ID).
     for p in positions {
-        if p.runtime == "human" {
+        if p.runtime == "human" || !p.boundary.is_empty() {
             continue;
         }
         if !p.machine.is_empty() && p.machine != machine_id {
@@ -339,7 +341,8 @@ pub fn bind_holders(
     out
 }
 
-/// Read positions from an org's verified `Benchfile.lock` (`config/organization.lua` cached JSON).
+/// Read positions from an org's verified `Benchfile.lock` (`config/organization.lua` cached JSON)
+/// and merge boundary/counterpart metadata (and external-only seats) from `config/topology.lua`.
 pub(crate) fn load_positions_from_lock(org: &str, org_root: &Path) -> Vec<PositionSpec> {
     let lock_path = org_root.join("Benchfile.lock");
     let Ok(raw) = fs::read_to_string(&lock_path) else {
@@ -353,27 +356,43 @@ pub(crate) fn load_positions_from_lock(org: &str, org_root: &Path) -> Vec<Positi
         return Vec::new();
     };
     let mut org_cfg: Option<&Value> = None;
+    let mut topo_cfg: Option<&Value> = None;
     for entry in pkgs.values() {
-        if let Some(item) = entry
-            .get("configs")
-            .and_then(|c| c.get("config/organization.lua"))
-            .and_then(|c| c.get("values"))
-        {
-            org_cfg = Some(item);
-            break;
+        let Some(configs) = entry.get("configs") else {
+            continue;
+        };
+        if org_cfg.is_none() {
+            if let Some(item) = configs
+                .get("config/organization.lua")
+                .and_then(|c| c.get("values"))
+            {
+                org_cfg = Some(item);
+            }
+        }
+        if topo_cfg.is_none() {
+            if let Some(item) = configs
+                .get("config/topology.lua")
+                .and_then(|c| c.get("values"))
+            {
+                topo_cfg = Some(item);
+            }
         }
     }
-    let Some(cfg) = org_cfg else {
+    if org_cfg.is_none() && topo_cfg.is_none() {
         return Vec::new();
-    };
-    let mut out = Vec::new();
+    }
+    let mut out: Vec<PositionSpec> = Vec::new();
     let parse_pos = |name_fallback: Option<&str>, v: &Value| -> Option<PositionSpec> {
         let obj = v.as_object()?;
         let name = obj
             .get("name")
             .and_then(|x| x.as_str())
             .or(name_fallback)?
+            .trim()
             .to_string();
+        if name.is_empty() {
+            return None;
+        }
         let holder = obj.get("holder").and_then(|x| x.as_object());
         let session_id = holder
             .and_then(|h| h.get("session"))
@@ -409,6 +428,18 @@ pub(crate) fn load_positions_from_lock(org: &str, org_root: &Path) -> Vec<Positi
             .unwrap_or("")
             .trim()
             .to_string();
+        let boundary = obj
+            .get("boundary")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let ops_counterpart = obj
+            .get("ops_counterpart")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
         Some(PositionSpec {
             org: org.to_string(),
             name,
@@ -418,18 +449,51 @@ pub(crate) fn load_positions_from_lock(org: &str, org_root: &Path) -> Vec<Positi
             aliases,
             status,
             redirect_to,
+            boundary,
+            ops_counterpart,
         })
     };
-    if let Some(arr) = cfg.get("positions").and_then(|v| v.as_array()) {
-        for v in arr {
-            if let Some(p) = parse_pos(None, v) {
-                out.push(p);
+    if let Some(cfg) = org_cfg {
+        if let Some(arr) = cfg.get("positions").and_then(|v| v.as_array()) {
+            for v in arr {
+                if let Some(p) = parse_pos(None, v) {
+                    out.push(p);
+                }
+            }
+        } else if let Some(map) = cfg.get("positions").and_then(|v| v.as_object()) {
+            for (k, v) in map {
+                if let Some(p) = parse_pos(Some(k), v) {
+                    out.push(p);
+                }
             }
         }
-    } else if let Some(map) = cfg.get("positions").and_then(|v| v.as_object()) {
-        for (k, v) in map {
-            if let Some(p) = parse_pos(Some(k), v) {
-                out.push(p);
+    }
+    if let Some(tcfg) = topo_cfg {
+        let mut merge_topo = |name_fallback: Option<&str>, v: &Value| {
+            let Some(tp) = parse_pos(name_fallback, v) else {
+                return;
+            };
+            if let Some(existing) = out.iter_mut().find(|p| p.name == tp.name) {
+                if !tp.boundary.is_empty() {
+                    existing.boundary = tp.boundary;
+                }
+                if !tp.ops_counterpart.is_empty() {
+                    existing.ops_counterpart = tp.ops_counterpart;
+                }
+                if existing.redirect_to.is_empty() && !tp.redirect_to.is_empty() {
+                    existing.redirect_to = tp.redirect_to;
+                }
+            } else {
+                out.push(tp);
+            }
+        };
+        if let Some(arr) = tcfg.get("positions").and_then(|v| v.as_array()) {
+            for v in arr {
+                merge_topo(None, v);
+            }
+        } else if let Some(map) = tcfg.get("positions").and_then(|v| v.as_object()) {
+            for (k, v) in map {
+                merge_topo(Some(k), v);
             }
         }
     }
@@ -1886,6 +1950,8 @@ mod tests {
                 aliases: vec!["old_ops".into()],
                 status: "active".into(),
                 redirect_to: String::new(),
+                boundary: String::new(),
+                ops_counterpart: String::new(),
             },
             PositionSpec {
                 org: "acme".into(),
@@ -1896,6 +1962,8 @@ mod tests {
                 aliases: vec![],
                 status: "active".into(),
                 redirect_to: String::new(),
+                boundary: String::new(),
+                ops_counterpart: String::new(),
             },
         ];
         let agents = vec![LiveAgent {
@@ -1922,6 +1990,8 @@ mod tests {
                 aliases: vec![],
                 status: "active".into(),
                 redirect_to: String::new(),
+                boundary: String::new(),
+                ops_counterpart: String::new(),
             },
             PositionSpec {
                 org: "acme".into(),
@@ -1932,6 +2002,8 @@ mod tests {
                 aliases: vec![],
                 status: "active".into(),
                 redirect_to: String::new(),
+                boundary: String::new(),
+                ops_counterpart: String::new(),
             },
             PositionSpec {
                 org: "acme".into(),
@@ -1942,6 +2014,8 @@ mod tests {
                 aliases: vec!["legacy_restarted".into()],
                 status: "active".into(),
                 redirect_to: String::new(),
+                boundary: String::new(),
+                ops_counterpart: String::new(),
             },
             PositionSpec {
                 org: "acme".into(),
@@ -1952,6 +2026,8 @@ mod tests {
                 aliases: vec![],
                 status: "active".into(),
                 redirect_to: String::new(),
+                boundary: String::new(),
+                ops_counterpart: String::new(),
             },
         ];
         let agents = vec![

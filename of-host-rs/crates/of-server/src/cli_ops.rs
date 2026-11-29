@@ -229,6 +229,24 @@ fn check_recipient_active(
     else {
         return Ok(());
     };
+    if !spec.boundary.is_empty() {
+        let msg = if !spec.ops_counterpart.is_empty() {
+            format!(
+                "recipient '{}' is an external seat (boundary: '{}', counterpart: '{}'); contact it via '{}' or route through '{}' instead (or pass --allow-inactive)",
+                spec.name, spec.boundary, spec.ops_counterpart, spec.boundary, spec.ops_counterpart
+            )
+        } else {
+            format!(
+                "recipient '{}' is an external seat (boundary: '{}'); contact it via '{}' instead (or pass --allow-inactive)",
+                spec.name, spec.boundary, spec.boundary
+            )
+        };
+        if allow_inactive {
+            eprintln!("warning: {msg}");
+            return Ok(());
+        }
+        bail!("{msg}");
+    }
     if !is_inactive_status(&spec.status) {
         return Ok(());
     }
@@ -716,7 +734,75 @@ pub struct AskArgs {
     pub tags: Option<String>,
     pub due: Option<String>,
     pub org: Option<String>,
+    pub amend: Option<String>,
+    pub reason: Option<String>,
     pub allow_inactive: bool,
+}
+
+fn build_ask_amended_payload(
+    ask_id: &str,
+    by: &str,
+    text: &str,
+    options: Option<&str>,
+    blocking: bool,
+    tags: Option<&str>,
+    due: Option<&str>,
+    reason: Option<&str>,
+) -> Value {
+    let (clean_text, _) = neutralize_mentions(text);
+    let mut changed: Vec<&str> = Vec::new();
+    let mut payload = json!({
+        "ask_id": ask_id,
+        "by": by,
+    });
+    if !clean_text.trim().is_empty() {
+        payload["text"] = Value::String(clean_text);
+        changed.push("text");
+    }
+    if let Some(raw_opts) = options {
+        let opts: Vec<String> = raw_opts
+            .split('|')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        payload["options"] = json!(opts);
+        changed.push("options");
+    }
+    if blocking {
+        payload["blocking"] = Value::Bool(true);
+        changed.push("blocking");
+    }
+    if let Some(raw_tags) = tags {
+        let tlist: Vec<String> = raw_tags
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        if !tlist.is_empty() {
+            payload["tags"] = json!(tlist);
+            changed.push("tags");
+        }
+    }
+    if let Some(raw_due) = due {
+        let d = raw_due.trim();
+        if !d.is_empty() {
+            if d.eq_ignore_ascii_case("none") {
+                payload["due"] = Value::Null;
+            } else {
+                payload["due"] = Value::String(d.to_string());
+            }
+            changed.push("due");
+        }
+    }
+    if let Some(raw_reason) = reason {
+        let r = raw_reason.trim();
+        if !r.is_empty() {
+            let (clean_reason, _) = neutralize_mentions(r);
+            payload["reason"] = Value::String(clean_reason);
+        }
+    }
+    payload["changed"] = json!(changed);
+    payload
 }
 
 pub async fn cmd_ask(args: AskArgs) -> Result<()> {
@@ -726,7 +812,46 @@ pub async fn cmd_ask(args: AskArgs) -> Result<()> {
     let pos = resolve_position(args.from.as_deref())?;
     let machine_id = load_machine_id(&state_dir);
     let server_url = resolve_server_url(&org, &config_dir)?;
-    let client = CoordHttpClient::new(server_url, config_dir.clone(), state_dir, machine_id.clone());
+    let client = CoordHttpClient::new(
+        server_url,
+        config_dir.clone(),
+        state_dir.clone(),
+        machine_id.clone(),
+    );
+
+    if let Some(ref raw_amend) = args.amend {
+        let raw_ref = raw_amend.trim();
+        if raw_ref.is_empty() {
+            bail!("--amend requires a card ref or ask event id");
+        }
+        let conn = open_ro_store(&state_dir);
+        let ask_id = conn
+            .as_ref()
+            .and_then(|c| resolve_ask_id(c, &org.name, raw_ref))
+            .unwrap_or_else(|| raw_ref.to_string());
+        let payload = build_ask_amended_payload(
+            &ask_id,
+            &pos,
+            &args.text,
+            args.options.as_deref(),
+            args.blocking,
+            args.tags.as_deref(),
+            args.due.as_deref(),
+            args.reason.as_deref(),
+        );
+        let ev = make_event("of.ask_amended", &org.name, &pos, &machine_id, payload);
+        let (st, resp) = client.post_batch_events(&org.name, &[ev]).await?;
+        let rejected_n = resp
+            .get("rejected")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if (st != 200 && st != 202) || rejected_n > 0 {
+            bail!("failed to publish ask amendment (HTTP {st}): {resp}");
+        }
+        outln(&format!("amended {raw_ref} ({ask_id})"));
+        return Ok(());
+    }
 
     let to = args
         .to
@@ -1828,6 +1953,8 @@ mod tests {
                 aliases: vec!["runner_coord".into()],
                 status: "active".into(),
                 redirect_to: String::new(),
+                boundary: String::new(),
+                ops_counterpart: String::new(),
             },
             crate::relay::PositionSpec {
                 org: "acme".into(),
@@ -1838,6 +1965,8 @@ mod tests {
                 aliases: vec!["legacy_runner".into()],
                 status: "parked".into(),
                 redirect_to: "ci_keeper".into(),
+                boundary: String::new(),
+                ops_counterpart: String::new(),
             },
             crate::relay::PositionSpec {
                 org: "acme".into(),
@@ -1848,6 +1977,8 @@ mod tests {
                 aliases: vec![],
                 status: "closed".into(),
                 redirect_to: String::new(),
+                boundary: String::new(),
+                ops_counterpart: String::new(),
             },
         ];
 
@@ -1896,5 +2027,180 @@ mod tests {
         assert!(eval_waiting_contact("obs_keeper", "org_keeper", Some(120.0), None, false).is_ok());
         // Open ask to the peer -> allowed
         assert!(eval_waiting_contact("obs_keeper", "org_keeper", None, Some(100.0), true).is_ok());
+    }
+
+    #[test]
+    fn rejects_external_boundary_recipients_and_merges_topology_from_lock() {
+        let tmp = std::env::temp_dir().join(format!("of-topo-lock-test-{}", Uuid::now_v7()));
+        fs::create_dir_all(&tmp).unwrap();
+        let lock_map = json!({
+            "packages": {
+                "org-pkg": {
+                    "configs": {
+                        "config/organization.lua": {
+                            "values": {
+                                "positions": [
+                                    {
+                                        "name": "ops_operator",
+                                        "status": "active",
+                                        "holder": { "runtime": "agent", "session": "sess-ops" }
+                                    },
+                                    {
+                                        "name": "shared_builder",
+                                        "status": "active",
+                                        "holder": { "runtime": "agent", "session": "" }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                },
+                "topo-pkg": {
+                    "configs": {
+                        "config/topology.lua": {
+                            "values": {
+                                "positions": {
+                                    "shared_builder": {
+                                        "boundary": "external_pr",
+                                        "ops_counterpart": "ops_operator"
+                                    },
+                                    "ext_builder_with_counterpart": {
+                                        "boundary": "external_pr",
+                                        "ops_counterpart": "ops_operator"
+                                    },
+                                    "ext_builder_standalone": {
+                                        "boundary": "external_queue"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        fs::write(tmp.join("Benchfile.lock"), lock_map.to_string()).unwrap();
+
+        let positions = crate::relay::load_positions_from_lock("acme", &tmp);
+        assert!(check_recipient_active(&positions, "ops_operator", false).is_ok());
+
+        let err_merged = check_recipient_active(&positions, "shared_builder", false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err_merged,
+            "recipient 'shared_builder' is an external seat (boundary: 'external_pr', counterpart: 'ops_operator'); contact it via 'external_pr' or route through 'ops_operator' instead (or pass --allow-inactive)"
+        );
+
+        let err_ext_cp = check_recipient_active(&positions, "ext_builder_with_counterpart", false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err_ext_cp,
+            "recipient 'ext_builder_with_counterpart' is an external seat (boundary: 'external_pr', counterpart: 'ops_operator'); contact it via 'external_pr' or route through 'ops_operator' instead (or pass --allow-inactive)"
+        );
+
+        let err_ext_solo = check_recipient_active(&positions, "ext_builder_standalone", false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err_ext_solo,
+            "recipient 'ext_builder_standalone' is an external seat (boundary: 'external_queue'); contact it via 'external_queue' instead (or pass --allow-inactive)"
+        );
+
+        // --allow-inactive / --force override allows external seats
+        assert!(check_recipient_active(&positions, "ext_builder_with_counterpart", true).is_ok());
+        assert!(check_recipient_active(&positions, "ext_builder_standalone", true).is_ok());
+
+        // Also verify array shape in config/topology.lua
+        let lock_arr = json!({
+            "packages": {
+                "topo-pkg": {
+                    "configs": {
+                        "config/topology.lua": {
+                            "values": {
+                                "positions": [
+                                    {
+                                        "name": "ext_arr_seat",
+                                        "boundary": "external_pr",
+                                        "ops_counterpart": "ops_operator"
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        fs::write(tmp.join("Benchfile.lock"), lock_arr.to_string()).unwrap();
+        let arr_positions = crate::relay::load_positions_from_lock("acme", &tmp);
+        let err_arr = check_recipient_active(&arr_positions, "ext_arr_seat", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err_arr.contains("external_pr"));
+        assert!(err_arr.contains("ops_operator"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_ask_amended_payload_matches_asks_lua_schema() {
+        // Minimal text-only amendment must omit options & blocking so existing card fields stay intact
+        let pl_min = build_ask_amended_payload(
+            "019c0000-0000-7000-8000-000000000001",
+            "ops_keeper",
+            "Updated question checking @/etc/secret and alice@example.com",
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(pl_min["ask_id"], "019c0000-0000-7000-8000-000000000001");
+        assert_eq!(pl_min["by"], "ops_keeper");
+        assert_eq!(
+            pl_min["text"],
+            "Updated question checking \u{ff20}/etc/secret and alice@example.com"
+        );
+        assert!(pl_min.get("options").is_none());
+        assert!(pl_min.get("blocking").is_none());
+        assert!(pl_min.get("version").is_none());
+        assert_eq!(pl_min["changed"], json!(["text"]));
+
+        // Full amendment with options, blocking, tags, due, reason
+        let pl_full = build_ask_amended_payload(
+            "019c0000-0000-7000-8000-000000000002",
+            "ops_keeper",
+            "Approve revised threshold?",
+            Some("yes, 50% | no, keep 25%"),
+            true,
+            Some("ops, risk"),
+            Some("2026-12-01T12:00:00Z"),
+            Some("corrected threshold after review"),
+        );
+        assert_eq!(pl_full["ask_id"], "019c0000-0000-7000-8000-000000000002");
+        assert_eq!(pl_full["by"], "ops_keeper");
+        assert_eq!(pl_full["text"], "Approve revised threshold?");
+        assert_eq!(pl_full["options"], json!(["yes, 50%", "no, keep 25%"]));
+        assert_eq!(pl_full["blocking"], json!(true));
+        assert_eq!(pl_full["tags"], json!(["ops", "risk"]));
+        assert_eq!(pl_full["due"], "2026-12-01T12:00:00Z");
+        assert_eq!(pl_full["reason"], "corrected threshold after review");
+        assert_eq!(
+            pl_full["changed"],
+            json!(["text", "options", "blocking", "tags", "due"])
+        );
+
+        // `--due none` clears due to null
+        let pl_due_none = build_ask_amended_payload(
+            "019c0000-0000-7000-8000-000000000003",
+            "ops_keeper",
+            "No deadline now",
+            None,
+            false,
+            None,
+            Some("none"),
+            None,
+        );
+        assert_eq!(pl_due_none["due"], Value::Null);
     }
 }
