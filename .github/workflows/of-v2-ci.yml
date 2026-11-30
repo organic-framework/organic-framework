@@ -193,3 +193,21 @@ jobs:
           OF_RS_BIN="$PWD/of-host-rs/target/release/of-rs" \
           PACKAGES_DIR="$PWD/packages" \
             bash packages/of-adapters/tests/run.sh
+
+      - name: Run of-guard PreToolUse Lua Bench test suite
+        env:
+          OF_AUTOMATION: "1"
+          SSH_AUTH_SOCK: ""
+        run: |
+          OF_RS_BIN="$PWD/of-host-rs/target/release/of-rs" \
+          PACKAGES_DIR="$PWD/packages" \
+            bash packages/of-guard/tests/run.sh
+
+      - name: Run of-access door profile downscoping Lua Bench test suite
+        env:
+          OF_AUTOMATION: "1"
+          SSH_AUTH_SOCK: ""
+        run: |
+          OF_RS_BIN="$PWD/of-host-rs/target/release/of-rs" \
+          PACKAGES_DIR="$PWD/packages" \
+            bash packages/of-access/tests/run.sh

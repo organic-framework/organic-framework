@@ -22,7 +22,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Cursor;
 use std::net::{IpAddr, SocketAddr};
@@ -346,6 +346,18 @@ pub struct ProxyProfileSpec {
     pub identities: Vec<String>,
 }
 
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+pub struct TokenDoorProfile {
+    #[serde(default)]
+    pub positions: Vec<String>,
+    #[serde(default)]
+    pub exchange_body: Option<Value>,
+    #[serde(default)]
+    pub scope_summary: Option<String>,
+    #[serde(default)]
+    pub default: bool,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct TokenDoorSpec {
     pub name: String,
@@ -368,6 +380,14 @@ pub struct TokenDoorSpec {
     pub emit_tokens_dir: Option<String>,
     #[serde(default)]
     pub identities: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_profile: Option<String>,
+    #[serde(default)]
+    pub exchange_body: Option<Value>,
+    #[serde(default)]
+    pub scope_summary: Option<String>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, TokenDoorProfile>,
 }
 
 fn default_https_port() -> u16 {
@@ -1657,7 +1677,125 @@ struct CachedToken {
 struct TokenDoorRuntime {
     spec: TokenDoorSpec,
     bindings: Vec<(String, String)>,
-    cache: Mutex<Option<CachedToken>>,
+    /// Cached upstream tokens isolated per `(door_name, profile_name)`.
+    cache: Mutex<HashMap<(String, String), CachedToken>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedTokenProfile<'a> {
+    pub name: String,
+    pub exchange_body: Option<&'a Value>,
+    pub scope_summary: Option<&'a str>,
+}
+
+/// Resolve the active token profile for `position`.
+/// Exact position matches take precedence over wildcard `"*"` (deterministic sorted order).
+/// Returns `None` (caller gets 403) when `profiles` is non-empty and no profile matches.
+pub fn resolve_token_profile<'a>(
+    spec: &'a TokenDoorSpec,
+    position: &str,
+) -> Option<ResolvedTokenProfile<'a>> {
+    let pos = position.trim();
+    if spec.profiles.is_empty() {
+        if let Some(ids) = &spec.identities {
+            if !ids.is_empty() && !ids.iter().any(|id| id == pos || id == "*") {
+                return None;
+            }
+        }
+        return Some(ResolvedTokenProfile {
+            name: "default".to_string(),
+            exchange_body: spec.exchange_body.as_ref(),
+            scope_summary: spec.scope_summary.as_deref(),
+        });
+    }
+
+    let make = |name: &str, prof: &'a TokenDoorProfile| ResolvedTokenProfile {
+        name: name.to_string(),
+        exchange_body: prof.exchange_body.as_ref().or(spec.exchange_body.as_ref()),
+        scope_summary: prof
+            .scope_summary
+            .as_deref()
+            .or(spec.scope_summary.as_deref()),
+    };
+
+    if !pos.is_empty() && pos != "*" {
+        for (pname, prof) in &spec.profiles {
+            if prof.positions.iter().any(|p| p == pos) {
+                return Some(make(pname, prof));
+            }
+        }
+    }
+
+    if let Some(dp_name) = spec.default_profile.as_deref() {
+        if let Some(dp) = spec.profiles.get(dp_name) {
+            if dp.positions.iter().any(|p| p == "*") {
+                return Some(make(dp_name, dp));
+            }
+        }
+    }
+    for (pname, prof) in &spec.profiles {
+        if prof.positions.iter().any(|p| p == "*") {
+            return Some(make(pname, prof));
+        }
+    }
+
+    if let Some(dp_name) = spec.default_profile.as_deref() {
+        if let Some(dp) = spec.profiles.get(dp_name) {
+            if dp.positions.is_empty() {
+                return Some(make(dp_name, dp));
+            }
+        }
+    }
+    for (pname, prof) in &spec.profiles {
+        if prof.default && prof.positions.is_empty() {
+            return Some(make(pname, prof));
+        }
+    }
+
+    None
+}
+
+fn format_exchange_body(exchange_body: Option<&Value>) -> Result<Option<String>> {
+    match exchange_body {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let parsed: Value = serde_json::from_str(trimmed)
+                .context("invalid JSON in token door exchange_body")?;
+            if trimmed.contains('\r') || trimmed.contains('\n') {
+                Ok(Some(serde_json::to_string(&parsed)?))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(v) => Ok(Some(serde_json::to_string(v)?)),
+    }
+}
+
+fn build_token_exchange_request(
+    spec: &TokenDoorSpec,
+    jwt: &str,
+    exchange_body: Option<&Value>,
+) -> Result<String> {
+    let mut sorted_headers: Vec<(&String, &String)> = spec.extra_headers.iter().collect();
+    sorted_headers.sort_by(|a, b| a.0.cmp(b.0));
+    let mut extra = String::new();
+    for (k, v) in sorted_headers {
+        extra.push_str(&format!("{k}: {v}\r\n"));
+    }
+    let body = format_exchange_body(exchange_body)?.unwrap_or_else(|| "{}".to_string());
+    Ok(format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{}User-Agent: of-supervisor-doors/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        spec.exchange_path,
+        spec.exchange_host,
+        jwt,
+        extra,
+        body.len(),
+        body
+    ))
 }
 
 fn verify_token_door_caller(bindings: &[(String, String)], dtok: &str) -> Result<String, String> {
@@ -1710,25 +1848,20 @@ fn sign_rs256_jwt(issuer: &str, pem_path: &Path) -> Result<String> {
     Ok(format!("{signing_input}.{sig}"))
 }
 
-async fn exchange_jwt_for_token(spec: &TokenDoorSpec) -> Result<String> {
+async fn exchange_jwt_for_token(
+    spec: &TokenDoorSpec,
+    exchange_body: Option<&Value>,
+) -> Result<String> {
     let pem = expand_home(&spec.pem_path);
     let issuer = spec.issuer.clone();
     let jwt = tokio::task::spawn_blocking(move || sign_rs256_jwt(&issuer, &pem)).await??;
+    let req = build_token_exchange_request(spec, &jwt, exchange_body)?;
 
     let tls = build_webpki_tls_connector();
     let sni = parse_server_name(&spec.exchange_host)?;
     let raw = tokio::time::timeout(Duration::from_secs(30), async {
         let tcp = TcpStream::connect((spec.exchange_host.as_str(), spec.exchange_port)).await?;
         let mut stream = tls.connect(sni, tcp).await?;
-
-        let mut extra = String::new();
-        for (k, v) in &spec.extra_headers {
-            extra.push_str(&format!("{k}: {v}\r\n"));
-        }
-        let req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{}User-Agent: of-supervisor-doors/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
-            spec.exchange_path, spec.exchange_host, jwt, extra
-        );
         stream.write_all(req.as_bytes()).await?;
         let mut buf = Vec::new();
         stream.read_to_end(&mut buf).await?;
@@ -1787,37 +1920,82 @@ fn decode_chunked(input: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+async fn get_or_mint_token_with<F, Fut>(
+    rt: &TokenDoorRuntime,
+    actor: &str,
+    minter: F,
+) -> std::result::Result<(String, String, Option<String>, bool), (u16, String)>
+where
+    F: FnOnce(TokenDoorSpec, Option<Value>) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let Some(resolved) = resolve_token_profile(&rt.spec, actor) else {
+        return Err((
+            403,
+            format!(
+                "forbidden: position '{}' has no matching profile on door '{}'",
+                actor, rt.spec.name
+            ),
+        ));
+    };
+    let profile_name = resolved.name.clone();
+    let scope_summary = resolved.scope_summary.map(String::from);
+    let body_owned = resolved.exchange_body.cloned();
+    let cache_key = (rt.spec.name.clone(), profile_name.clone());
+
+    let mut guard = rt.cache.lock().await;
+    if let Some(c) = guard.get(&cache_key) {
+        if c.expires_at > Instant::now() + Duration::from_secs(300) {
+            return Ok((c.token.clone(), profile_name, scope_summary, false));
+        }
+    }
+    let tok = minter(rt.spec.clone(), body_owned)
+        .await
+        .map_err(|e| (502, e.to_string()))?;
+    guard.insert(
+        cache_key,
+        CachedToken {
+            token: tok.clone(),
+            expires_at: Instant::now() + Duration::from_secs(rt.spec.ttl_seconds),
+        },
+    );
+    Ok((tok, profile_name, scope_summary, true))
+}
+
 async fn get_or_mint_token(
     rt: &TokenDoorRuntime,
     actor: &str,
     org: &str,
     stores: &Arc<StoreDir>,
-) -> Result<String> {
-    let mut guard = rt.cache.lock().await;
-    if let Some(c) = guard.as_ref() {
-        if c.expires_at > Instant::now() + Duration::from_secs(300) {
-            return Ok(c.token.clone());
-        }
+) -> std::result::Result<(String, String, Option<String>), (u16, String)> {
+    let (tok, profile_name, scope_summary, minted) =
+        get_or_mint_token_with(rt, actor, |spec, body| async move {
+            exchange_jwt_for_token(&spec, body.as_ref()).await
+        })
+        .await?;
+    if minted {
+        let stores_c = Arc::clone(stores);
+        let org_c = org.to_string();
+        let dn = rt.spec.name.clone();
+        let actor_c = actor.to_string();
+        let prof_c = profile_name.clone();
+        let scope_c = scope_summary.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = stores_c.record_audit_event(
+                &org_c,
+                &format!("door:{dn}"),
+                "of.door_token_mint",
+                &actor_c,
+                &json!({
+                    "door": dn,
+                    "actor": actor_c,
+                    "profile": prof_c,
+                    "scope_summary": scope_c,
+                }),
+            );
+        });
     }
-    let tok = exchange_jwt_for_token(&rt.spec).await?;
-    *guard = Some(CachedToken {
-        token: tok.clone(),
-        expires_at: Instant::now() + Duration::from_secs(rt.spec.ttl_seconds),
-    });
-    let stores_c = Arc::clone(stores);
-    let org_c = org.to_string();
-    let dn = rt.spec.name.clone();
-    let actor_c = actor.to_string();
-    tokio::task::spawn_blocking(move || {
-        let _ = stores_c.record_audit_event(
-            &org_c,
-            &format!("door:{dn}"),
-            "of.door_token_mint",
-            &actor_c,
-            &json!({ "door": dn, "actor": actor_c }),
-        );
-    });
-    Ok(tok)
+    Ok((tok, profile_name, scope_summary))
 }
 
 #[derive(Clone)]
@@ -2156,9 +2334,48 @@ async fn start_doors_socket(
                 fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             }
         }
-        let ids: Vec<String> = match &s.identities {
-            Some(list) if !list.is_empty() => list.clone(),
-            _ => vec!["default".to_string()],
+        let ids: Vec<String> = if !s.profiles.is_empty() {
+            let mut id_set = BTreeSet::new();
+            for prof in s.profiles.values() {
+                for p in &prof.positions {
+                    if p == "*" {
+                        id_set.insert("default".to_string());
+                    } else if !p.is_empty() {
+                        id_set.insert(p.clone());
+                    }
+                }
+            }
+            if let Some(list) = &s.identities {
+                for id in list {
+                    if id == "*" {
+                        id_set.insert("default".to_string());
+                    } else if !id.is_empty() {
+                        id_set.insert(id.clone());
+                    }
+                }
+            }
+            if resolve_token_profile(&s, "default").is_some() {
+                id_set.insert("default".to_string());
+            }
+            id_set
+                .into_iter()
+                .filter(|id| resolve_token_profile(&s, id).is_some())
+                .collect()
+        } else {
+            match &s.identities {
+                Some(list) if !list.is_empty() => {
+                    let mut id_set = BTreeSet::new();
+                    for id in list {
+                        if id == "*" {
+                            id_set.insert("default".to_string());
+                        } else if !id.is_empty() {
+                            id_set.insert(id.clone());
+                        }
+                    }
+                    id_set.into_iter().collect()
+                }
+                _ => vec!["default".to_string()],
+            }
         };
         let mut bindings = Vec::new();
         for id in ids {
@@ -2175,7 +2392,7 @@ async fn start_doors_socket(
             Arc::new(TokenDoorRuntime {
                 spec: s,
                 bindings,
-                cache: Mutex::new(None),
+                cache: Mutex::new(HashMap::new()),
             }),
         );
     }
@@ -2296,16 +2513,18 @@ async fn start_doors_socket(
                             match dm.get(door) {
                                 None => json!({ "ok": false, "error": format!("unknown door {door:?}") }),
                                 Some(rt) => match verify_token_door_caller(&rt.bindings, dtok) {
-                                    Err(reason) => json!({ "ok": false, "error": reason }),
+                                    Err(reason) => json!({ "ok": false, "status": 401, "error": reason }),
                                     Ok(actor) => match get_or_mint_token(rt, &actor, &org_c, &st_c).await {
-                                        Ok(tok) => json!({
+                                        Ok((tok, profile_name, scope_summary)) => json!({
                                             "ok": true,
                                             "actor": actor,
+                                            "profile": profile_name,
+                                            "scope_summary": scope_summary,
                                             "token": tok,
                                             "host": rt.spec.credential_host,
                                             "username": rt.spec.credential_username,
                                         }),
-                                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                        Err((status, msg)) => json!({ "ok": false, "status": status, "error": msg }),
                                     },
                                 },
                             }
@@ -3750,5 +3969,210 @@ mod tests {
         assert_eq!(f3.0, STREAM_FRAME_EXIT);
         assert_eq!(i32::from_be_bytes(f3.1.try_into().unwrap()), 42);
         assert!(read_stream_frame(&mut cur).await.unwrap().is_none());
+    }
+
+    fn sample_profiled_token_door() -> TokenDoorSpec {
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "standard".to_string(),
+            TokenDoorProfile {
+                positions: vec!["*".to_string()],
+                exchange_body: Some(Value::String(
+                    r#"{"permissions":{"actions":"read","contents":"write"}}"#.to_string(),
+                )),
+                scope_summary: Some("actions:read, contents:write".to_string()),
+                default: true,
+            },
+        );
+        profiles.insert(
+            "actions-write".to_string(),
+            TokenDoorProfile {
+                positions: vec!["ci_keeper".to_string(), "bot_operator".to_string()],
+                exchange_body: Some(json!({
+                    "permissions": { "actions": "write", "contents": "write" },
+                    "repositories": ["repo-a"]
+                })),
+                scope_summary: Some("actions:write, contents:write (repos: repo-a)".to_string()),
+                default: false,
+            },
+        );
+        let mut extra_headers = HashMap::new();
+        extra_headers.insert("Accept".to_string(), "application/vnd.vcs+json".to_string());
+        TokenDoorSpec {
+            name: "vcs".to_string(),
+            kind: "jwt_exchange_rs256".to_string(),
+            issuer: "1001".to_string(),
+            pem_path: "/dev/null".to_string(),
+            exchange_host: "api.vcs.example.test".to_string(),
+            exchange_port: 443,
+            exchange_path: "/app/installations/99/access_tokens".to_string(),
+            ttl_seconds: 3300,
+            credential_host: Some("git.example.test".to_string()),
+            credential_username: Some("x-access-token".to_string()),
+            extra_headers,
+            emit_tokens_dir: None,
+            identities: None,
+            default_profile: Some("standard".to_string()),
+            exchange_body: None,
+            scope_summary: None,
+            profiles,
+        }
+    }
+
+    #[test]
+    fn token_door_profile_resolution_exact_overrides_wildcard_and_denies_unmatched() {
+        let spec = sample_profiled_token_door();
+
+        // Exact position match beats "*" wildcard
+        let ci = resolve_token_profile(&spec, "ci_keeper").unwrap();
+        assert_eq!(ci.name, "actions-write");
+        assert_eq!(
+            ci.scope_summary,
+            Some("actions:write, contents:write (repos: repo-a)")
+        );
+
+        // Unlisted position falls back to "*" wildcard ("standard")
+        let dev = resolve_token_profile(&spec, "acme_dev").unwrap();
+        assert_eq!(dev.name, "standard");
+        assert_eq!(dev.scope_summary, Some("actions:read, contents:write"));
+
+        // Restricted door with no "*" and no default_profile denies unmatched positions
+        let mut restricted = sample_profiled_token_door();
+        restricted.default_profile = None;
+        restricted.profiles.remove("standard");
+        assert_eq!(
+            resolve_token_profile(&restricted, "ci_keeper").unwrap().name,
+            "actions-write"
+        );
+        assert!(resolve_token_profile(&restricted, "acme_dev").is_none());
+
+        // Backward compatibility when profiles map is empty
+        let mut legacy = sample_profiled_token_door();
+        legacy.profiles.clear();
+        legacy.default_profile = None;
+        let leg = resolve_token_profile(&legacy, "any_agent").unwrap();
+        assert_eq!(leg.name, "default");
+        assert!(leg.exchange_body.is_none());
+    }
+
+    #[test]
+    fn token_exchange_request_formats_json_body_and_empty_fallback() {
+        let spec = sample_profiled_token_door();
+
+        // 1. String exchange_body (canonical JSON)
+        let std_prof = resolve_token_profile(&spec, "acme_dev").unwrap();
+        let req_str = build_token_exchange_request(&spec, "jwt-abc", std_prof.exchange_body).unwrap();
+        let expected_std_body = r#"{"permissions":{"actions":"read","contents":"write"}}"#;
+        assert!(req_str.starts_with("POST /app/installations/99/access_tokens HTTP/1.1\r\n"));
+        assert!(req_str.contains("Content-Type: application/json\r\n"));
+        assert!(req_str.contains(&format!("Content-Length: {}\r\n", expected_std_body.len())));
+        assert!(req_str.ends_with(&format!("\r\n\r\n{expected_std_body}")));
+
+        // 2. Structured Value::Object exchange_body
+        let ci_prof = resolve_token_profile(&spec, "ci_keeper").unwrap();
+        let req_obj = build_token_exchange_request(&spec, "jwt-xyz", ci_prof.exchange_body).unwrap();
+        let (_, body_part) = req_obj.split_once("\r\n\r\n").unwrap();
+        assert!(req_obj.contains(&format!("Content-Length: {}\r\n", body_part.len())));
+        let parsed: Value = serde_json::from_str(body_part).unwrap();
+        assert_eq!(parsed["permissions"]["actions"], "write");
+        assert_eq!(parsed["repositories"], json!(["repo-a"]));
+
+        // 3. Absent exchange_body preserves legacy empty-object POST behavior
+        let req_empty = build_token_exchange_request(&spec, "jwt-0", None).unwrap();
+        assert!(req_empty.contains("Content-Type: application/json\r\n"));
+        assert!(req_empty.contains("Content-Length: 2\r\n"));
+        assert!(req_empty.ends_with("\r\n\r\n{}"));
+
+        // 4. Invalid JSON string fails closed
+        let bad = Value::String("{not-valid-json".to_string());
+        assert!(build_token_exchange_request(&spec, "jwt-bad", Some(&bad)).is_err());
+    }
+
+    #[tokio::test]
+    async fn token_door_cache_isolates_profiles_and_denies_unauthorized_with_403() {
+        let spec = sample_profiled_token_door();
+        let rt = TokenDoorRuntime {
+            spec,
+            bindings: Vec::new(),
+            cache: Mutex::new(HashMap::new()),
+        };
+
+        let mint_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // First call for regular position mints a "standard" token
+        let c1 = Arc::clone(&mint_calls);
+        let (tok_dev, prof_dev, _, minted1) = get_or_mint_token_with(&rt, "acme_dev", move |_, body| {
+            c1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                let s = format_exchange_body(body.as_ref())?.unwrap_or_default();
+                assert!(s.contains(r#""actions":"read""#), "unexpected body: {s}");
+                Ok("tok-standard-1".to_string())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tok_dev, "tok-standard-1");
+        assert_eq!(prof_dev, "standard");
+        assert!(minted1);
+        assert_eq!(mint_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Another position on the same "standard" profile hits the cache without re-minting
+        let c2 = Arc::clone(&mint_calls);
+        let (tok_dev2, prof_dev2, _, minted2) =
+            get_or_mint_token_with(&rt, "acme_qa", move |_, _| {
+                c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { Ok("should-not-mint".to_string()) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(tok_dev2, "tok-standard-1");
+        assert_eq!(prof_dev2, "standard");
+        assert!(!minted2);
+        assert_eq!(mint_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // High-privilege position "ci_keeper" MUST NOT reuse "standard" cache; mints separately
+        let c3 = Arc::clone(&mint_calls);
+        let (tok_ci, prof_ci, _, minted3) =
+            get_or_mint_token_with(&rt, "ci_keeper", move |_, body| {
+                c3.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    let s = format_exchange_body(body.as_ref())?.unwrap_or_default();
+                    assert!(s.contains(r#""actions":"write""#), "unexpected body: {s}");
+                    Ok("tok-actions-write-1".to_string())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(tok_ci, "tok-actions-write-1");
+        assert_eq!(prof_ci, "actions-write");
+        assert!(minted3);
+        assert_eq!(mint_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Low-privilege position MUST NEVER receive the cached high-privilege token
+        let (tok_dev_again, prof_dev_again, _, minted4) =
+            get_or_mint_token_with(&rt, "acme_dev", |_, _| async move {
+                Ok("should-not-mint".to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(tok_dev_again, "tok-standard-1");
+        assert_eq!(prof_dev_again, "standard");
+        assert!(!minted4);
+
+        // Restricted door without matching profile returns 403
+        let mut restricted_spec = sample_profiled_token_door();
+        restricted_spec.default_profile = None;
+        restricted_spec.profiles.remove("standard");
+        let rt_restricted = TokenDoorRuntime {
+            spec: restricted_spec,
+            bindings: Vec::new(),
+            cache: Mutex::new(HashMap::new()),
+        };
+        let err = get_or_mint_token_with(&rt_restricted, "acme_dev", |_, _| async move {
+            Ok("never".to_string())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, 403);
     }
 }

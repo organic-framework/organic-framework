@@ -70,6 +70,190 @@ local function list_contains(arr, val)
   return false
 end
 
+local function json_escape_str(s)
+  return '"' .. s:gsub('[%z\1-\31\\"]', function(c)
+    if c == '"' then return '\\"'
+    elseif c == "\\" then return "\\\\"
+    elseif c == "\b" then return "\\b"
+    elseif c == "\f" then return "\\f"
+    elseif c == "\n" then return "\\n"
+    elseif c == "\r" then return "\\r"
+    elseif c == "\t" then return "\\t"
+    else return string.format("\\u%04x", c:byte())
+    end
+  end) .. '"'
+end
+
+local function is_json_array(t)
+  local n = #t
+  if n == 0 then return false end
+  local count = 0
+  for k in pairs(t) do
+    if type(k) ~= "number" or k < 1 or k > n or math.floor(k) ~= k then
+      return false
+    end
+    count = count + 1
+  end
+  return count == n
+end
+
+local function json_encode(v)
+  local tv = type(v)
+  if v == nil then
+    return "null"
+  elseif tv == "boolean" then
+    return v and "true" or "false"
+  elseif tv == "number" then
+    return tostring(v)
+  elseif tv == "string" then
+    return json_escape_str(v)
+  elseif tv == "table" then
+    if is_json_array(v) then
+      local items = {}
+      for i = 1, #v do
+        items[#items + 1] = json_encode(v[i])
+      end
+      return "[" .. table.concat(items, ",") .. "]"
+    else
+      local keys = {}
+      for k in pairs(v) do keys[#keys + 1] = k end
+      table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+      local items = {}
+      for _, k in ipairs(keys) do
+        items[#items + 1] = json_escape_str(tostring(k)) .. ":" .. json_encode(v[k])
+      end
+      return "{" .. table.concat(items, ",") .. "}"
+    end
+  end
+  return "null"
+end
+
+local function compile_token_exchange_body(door_kind, spec)
+  if type(spec) ~= "table" then return nil end
+  if type(spec.exchange_body) == "string" and spec.exchange_body ~= "" then
+    return spec.exchange_body
+  elseif type(spec.exchange_body) == "table" and next(spec.exchange_body) ~= nil then
+    return json_encode(spec.exchange_body)
+  end
+  if door_kind == "github_app" then
+    local body = {}
+    if type(spec.permissions) == "table" and next(spec.permissions) ~= nil then
+      body.permissions = spec.permissions
+    end
+    if type(spec.repositories) == "table" and #spec.repositories > 0 then
+      body.repositories = spec.repositories
+    end
+    if type(spec.repository_ids) == "table" and #spec.repository_ids > 0 then
+      body.repository_ids = spec.repository_ids
+    end
+    if next(body) ~= nil then
+      return json_encode(body)
+    end
+  end
+  return nil
+end
+
+local function compile_scope_summary(spec)
+  if type(spec) ~= "table" then return nil end
+  if type(spec.scope_summary) == "string" and spec.scope_summary ~= "" then
+    return spec.scope_summary
+  end
+  local perm_part = nil
+  if type(spec.permissions) == "table" and next(spec.permissions) ~= nil then
+    local pkeys = {}
+    for k in pairs(spec.permissions) do pkeys[#pkeys + 1] = k end
+    table.sort(pkeys, function(a, b) return tostring(a) < tostring(b) end)
+    local parts = {}
+    for _, k in ipairs(pkeys) do
+      parts[#parts + 1] = tostring(k) .. ":" .. tostring(spec.permissions[k])
+    end
+    perm_part = table.concat(parts, ", ")
+  end
+  local repo_part = nil
+  if type(spec.repositories) == "table" and #spec.repositories > 0 then
+    repo_part = "repos: " .. table.concat(spec.repositories, ", ")
+  end
+  if perm_part and repo_part then
+    return perm_part .. " (" .. repo_part .. ")"
+  end
+  return perm_part or repo_part
+end
+
+local function resolve_token_door_profile(d, pnames, position, grants, now_iso)
+  if type(d.profiles) ~= "table" or #pnames == 0 then
+    local list = d.positions or d.identities
+    if type(list) == "table" and #list > 0 then
+      local exact = position ~= "*" and list_contains(list, position)
+      local wild = list_contains(list, "*")
+      if (exact or wild or d.default == true) and has_grant(grants, position, d.require_grant, now_iso) then
+        return "default", (exact and position or "default"), compile_token_exchange_body(d.kind, d), compile_scope_summary(d)
+      end
+      return nil
+    end
+    if has_grant(grants, position, d.require_grant, now_iso) then
+      return "default", "default", compile_token_exchange_body(d.kind, d), compile_scope_summary(d)
+    end
+    return nil
+  end
+
+  local function finish(pk, p, identity)
+    local body = compile_token_exchange_body(d.kind, p) or compile_token_exchange_body(d.kind, d)
+    local summary = compile_scope_summary(p) or compile_scope_summary(d)
+    return pk, identity, body, summary
+  end
+
+  -- 1. Exact position match takes precedence over wildcard "*"
+  if position ~= "*" then
+    for _, pk in ipairs(pnames) do
+      local p = d.profiles[pk]
+      if type(p) == "table" then
+        local plist = p.positions or p.identities
+        if list_contains(plist, position) and has_grant(grants, position, p.require_grant, now_iso) then
+          return finish(pk, p, position)
+        end
+      end
+    end
+  end
+
+  -- 2. Wildcard "*" match (preferring default_profile if it also matches "*")
+  if type(d.default_profile) == "string" and type(d.profiles[d.default_profile]) == "table" then
+    local dp = d.profiles[d.default_profile]
+    local plist = dp.positions or dp.identities
+    if list_contains(plist, "*") and has_grant(grants, position, dp.require_grant, now_iso) then
+      return finish(d.default_profile, dp, "default")
+    end
+  end
+  for _, pk in ipairs(pnames) do
+    local p = d.profiles[pk]
+    if type(p) == "table" then
+      local plist = p.positions or p.identities
+      if list_contains(plist, "*") and has_grant(grants, position, p.require_grant, now_iso) then
+        return finish(pk, p, "default")
+      end
+    end
+  end
+
+  -- 3. Explicit default_profile / p.default fallback when its positions list is empty
+  if type(d.default_profile) == "string" and type(d.profiles[d.default_profile]) == "table" then
+    local dp = d.profiles[d.default_profile]
+    local plist = dp.positions or dp.identities
+    if (type(plist) ~= "table" or #plist == 0) and has_grant(grants, position, dp.require_grant, now_iso) then
+      return finish(d.default_profile, dp, "default")
+    end
+  end
+  for _, pk in ipairs(pnames) do
+    local p = d.profiles[pk]
+    if type(p) == "table" and p.default == true then
+      local plist = p.positions or p.identities
+      if (type(plist) ~= "table" or #plist == 0) and has_grant(grants, position, p.require_grant, now_iso) then
+        return finish(pk, p, "default")
+      end
+    end
+  end
+
+  return nil
+end
+
 local function normalize_cmd(v)
   if type(v) == "string" and v ~= "" then
     return { v }
@@ -151,7 +335,8 @@ function M.door_plan(ctx)
           profiles = (#profiles > 0) and profiles or nil,
         }
       elseif d.kind == "github_app" or d.kind == "jwt_exchange_rs256" then
-        local extra = d.extra_headers or {}
+        local extra = {}
+        for ek, ev in pairs(d.extra_headers or {}) do extra[ek] = ev end
         if d.kind == "github_app" then
           if not extra["Accept"] then extra["Accept"] = "application/vnd.github+json" end
           if not extra["X-GitHub-Api-Version"] then extra["X-GitHub-Api-Version"] = "2022-11-28" end
@@ -162,11 +347,37 @@ function M.door_plan(ctx)
             allowed_ids[#allowed_ids + 1] = pos
           end
         end
+        local top_exchange_body = compile_token_exchange_body(d.kind, d)
+        local top_scope_summary = compile_scope_summary(d)
+        local compiled_profiles = nil
+        if type(d.profiles) == "table" and next(d.profiles) ~= nil then
+          compiled_profiles = {}
+          local pnames = {}
+          for pk in pairs(d.profiles) do pnames[#pnames + 1] = pk end
+          table.sort(pnames)
+          for _, pk in ipairs(pnames) do
+            local p = d.profiles[pk]
+            if type(p) == "table" then
+              local prof_positions = {}
+              for _, pos in ipairs(p.positions or p.identities or {}) do
+                if has_grant(grants, pos, p.require_grant, now_iso) then
+                  prof_positions[#prof_positions + 1] = pos
+                end
+              end
+              compiled_profiles[pk] = {
+                positions = prof_positions,
+                exchange_body = compile_token_exchange_body(d.kind, p),
+                scope_summary = compile_scope_summary(p),
+                default = (p.default == true) or (d.default_profile == pk) or nil,
+              }
+            end
+          end
+        end
         token_doors[#token_doors + 1] = {
           name = name,
           kind = "jwt_exchange_rs256",
           issuer = tostring(d.app_id or d.issuer or ""),
-          pem_path = d.pem_path,
+          pem_path = d.pem_path or d.private_key_path,
           exchange_host = d.exchange_host or "api.github.com",
           exchange_port = d.exchange_port or 443,
           exchange_path = d.exchange_path or ("/app/installations/" .. tostring(d.installation_id or "") .. "/access_tokens"),
@@ -176,6 +387,10 @@ function M.door_plan(ctx)
           extra_headers = extra,
           emit_tokens_dir = d.emit_tokens_dir or (state_dir .. "/doors/" .. name),
           identities = (#allowed_ids > 0) and allowed_ids or nil,
+          default_profile = d.default_profile,
+          exchange_body = top_exchange_body,
+          scope_summary = top_scope_summary,
+          profiles = compiled_profiles,
         }
       elseif d.kind == "ssh_door" or d.kind == "exec_door" then
         local profiles = {}
@@ -357,6 +572,16 @@ function M.resolve_position(ctx)
             break
           end
         end
+      elseif d.kind == "github_app" or d.kind == "jwt_exchange_rs256" then
+        local chosen, matched_identity, ex_body, summary = resolve_token_door_profile(d, pnames, position, grants, now_iso)
+        if chosen and matched_identity then
+          profiles[name] = {
+            profile = chosen,
+            identity = matched_identity,
+            exchange_body = ex_body,
+            scope_summary = summary,
+          }
+        end
       elseif d.kind == "slack_door" then
         local matched = {}
         for _, pk in ipairs(pnames) do
@@ -436,6 +661,7 @@ function M.render_host(ctx)
   for _, d in pairs(doors) do
     if type(d) == "table" then
       add_prot(d.pem_path)
+      add_prot(d.private_key_path)
       add_prot(d.token_path)
       add_prot(d.read_token_path)
       add_prot(d.write_token_path)

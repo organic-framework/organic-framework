@@ -2294,6 +2294,8 @@ pub struct DoorProfileSummary {
     pub channels: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub verbs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -2303,6 +2305,8 @@ pub struct DoorSummary {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
     pub profiles: Vec<DoorProfileSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_summary: Option<String>,
     pub invoke: String,
 }
 
@@ -2335,14 +2339,72 @@ fn find_locked_doors(lock_packages: &Value) -> Option<&serde_json::Map<String, V
     None
 }
 
-fn str_list_matches_position(val: Option<&Value>, position: &str) -> bool {
+fn str_list_matches_exact(val: Option<&Value>, position: &str) -> bool {
+    position != "*"
+        && val
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str()).any(|s| s == position))
+            .unwrap_or(false)
+}
+
+fn str_list_has_wildcard(val: Option<&Value>) -> bool {
     val.and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str())
-                .any(|s| s == position || s == "*")
-        })
+        .map(|arr| arr.iter().filter_map(|x| x.as_str()).any(|s| s == "*"))
         .unwrap_or(false)
+}
+
+fn str_list_matches_position(val: Option<&Value>, position: &str) -> bool {
+    str_list_matches_exact(val, position) || str_list_has_wildcard(val)
+}
+
+fn derive_scope_summary(obj: &Value) -> Option<String> {
+    if let Some(s) = obj
+        .get("scope_summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_string());
+    }
+    let perm_part = obj
+        .get("permissions")
+        .and_then(|v| v.as_object())
+        .and_then(|map| {
+            let mut entries: Vec<String> = map
+                .iter()
+                .filter_map(|(k, v)| {
+                    let vs = match v {
+                        Value::String(s) => s.trim().to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        Value::Number(n) => n.to_string(),
+                        _ => return None,
+                    };
+                    if vs.is_empty() {
+                        None
+                    } else {
+                        Some(format!("{k}:{vs}"))
+                    }
+                })
+                .collect();
+            entries.sort();
+            if entries.is_empty() {
+                None
+            } else {
+                Some(entries.join(", "))
+            }
+        });
+    let repos = extract_string_vec(obj.get("repositories"));
+    let repo_part = if repos.is_empty() {
+        None
+    } else {
+        Some(format!("repos: {}", repos.join(", ")))
+    };
+    match (perm_part, repo_part) {
+        (Some(p), Some(r)) => Some(format!("{p} ({r})")),
+        (Some(p), None) => Some(p),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
 }
 
 fn extract_string_vec(val: Option<&Value>) -> Vec<String> {
@@ -2400,6 +2462,7 @@ fn build_profile_summary(
         .filter(|s| !s.is_empty())
         .map(String::from);
     let hosts = extract_profile_hosts(profile, default_user.as_deref());
+    let scope_summary = derive_scope_summary(profile);
     DoorProfileSummary {
         name: name.to_string(),
         default: is_default,
@@ -2409,6 +2472,7 @@ fn build_profile_summary(
         deny_tools: extract_string_vec(profile.get("deny_tools")),
         channels: extract_string_vec(profile.get("channels")),
         verbs: extract_string_vec(profile.get("verbs")),
+        scope_summary,
     }
 }
 
@@ -2502,21 +2566,28 @@ pub fn collect_doors_from_lock(lock_packages: &Value, position: Option<&str>) ->
                 .map(|(pk, pv)| build_profile_summary(pk, pv, default_profile_name))
                 .collect()
         } else if let Some(pos) = pos_filter {
-            let mut explicit = Vec::new();
+            let mut exact = Vec::new();
+            let mut wildcards = Vec::new();
             let mut defaults = Vec::new();
             for (pk, pv) in &raw_profiles {
                 let p_default = pv.get("default").and_then(|v| v.as_bool()) == Some(true)
                     || default_profile_name == Some(pk.as_str());
-                let p_explicit = str_list_matches_position(pv.get("positions"), pos)
-                    || str_list_matches_position(pv.get("identities"), pos);
-                if p_explicit {
-                    explicit.push(build_profile_summary(pk, pv, default_profile_name));
+                let p_exact = str_list_matches_exact(pv.get("positions"), pos)
+                    || str_list_matches_exact(pv.get("identities"), pos);
+                let p_wild = str_list_has_wildcard(pv.get("positions"))
+                    || str_list_has_wildcard(pv.get("identities"));
+                if p_exact {
+                    exact.push(build_profile_summary(pk, pv, default_profile_name));
+                } else if p_wild {
+                    wildcards.push(build_profile_summary(pk, pv, default_profile_name));
                 } else if p_default {
                     defaults.push(build_profile_summary(pk, pv, default_profile_name));
                 }
             }
-            if !explicit.is_empty() {
-                explicit
+            if !exact.is_empty() {
+                exact
+            } else if !wildcards.is_empty() {
+                wildcards
             } else {
                 defaults
             }
@@ -2526,6 +2597,8 @@ pub fn collect_doors_from_lock(lock_packages: &Value, position: Option<&str>) ->
                 .filter(|(pk, pv)| {
                     pv.get("default").and_then(|v| v.as_bool()) == Some(true)
                         || default_profile_name == Some(pk.as_str())
+                        || str_list_has_wildcard(pv.get("positions"))
+                        || str_list_has_wildcard(pv.get("identities"))
                 })
                 .map(|(pk, pv)| build_profile_summary(pk, pv, default_profile_name))
                 .collect()
@@ -2541,11 +2614,17 @@ pub fn collect_doors_from_lock(lock_packages: &Value, position: Option<&str>) ->
         }
 
         let invoke = door_invoke_hint(door_name, &kind, door_val);
+        let door_scope_summary = if matched_profiles.is_empty() {
+            derive_scope_summary(door_val)
+        } else {
+            None
+        };
         summaries.push(DoorSummary {
             door: door_name.clone(),
             kind,
             default: door_default,
             profiles: matched_profiles,
+            scope_summary: door_scope_summary,
             invoke,
         });
     }
@@ -2591,10 +2670,18 @@ pub fn format_door_list_table(position: Option<&str>, doors: &[DoorSummary]) -> 
     for d in doors {
         if d.profiles.is_empty() {
             let p_col = if d.default { "(default)" } else { "-" };
-            lines.push(format!(
-                "{:<w_door$}  {:<w_kind$}  {:<w_prof$}  invoke: {}",
-                d.door, d.kind, p_col, d.invoke
-            ));
+            if let Some(ref scopes) = d.scope_summary {
+                lines.push(format!(
+                    "{:<w_door$}  {:<w_kind$}  {:<w_prof$}  scopes: {}",
+                    d.door, d.kind, p_col, scopes
+                ));
+                lines.push(format!("{indent}invoke: {}", d.invoke));
+            } else {
+                lines.push(format!(
+                    "{:<w_door$}  {:<w_kind$}  {:<w_prof$}  invoke: {}",
+                    d.door, d.kind, p_col, d.invoke
+                ));
+            }
             continue;
         }
         let last_idx = d.profiles.len().saturating_sub(1);
@@ -2602,6 +2689,11 @@ pub fn format_door_list_table(position: Option<&str>, doors: &[DoorSummary]) -> 
             let d_col = if idx == 0 { d.door.as_str() } else { "" };
             let k_col = if idx == 0 { d.kind.as_str() } else { "" };
             let mut details: Vec<String> = Vec::new();
+            if let Some(ref scopes) = p.scope_summary {
+                if !scopes.is_empty() {
+                    details.push(format!("scopes: {scopes}"));
+                }
+            }
             if !p.allow_tools.is_empty() {
                 details.push(format!("allow_tools: {}", p.allow_tools.join(", ")));
             }
@@ -3374,5 +3466,84 @@ mod tests {
         assert_eq!(format_wake_remaining(45), "45s");
         assert_eq!(format_wake_remaining(5400), "1h30m");
         assert_eq!(format_wake_remaining(5415), "1h30m15s");
+    }
+
+    #[test]
+    fn door_list_resolves_token_door_profiles_and_renders_scope_summary() {
+        let lock_packages = json!({
+            "access-pkg": {
+                "configs": {
+                    "config/access.lua": {
+                        "values": {
+                            "doors": {
+                                "vcs-broker": {
+                                    "kind": "jwt_exchange_rs256",
+                                    "private_key_path": "/srv/secrets/vcs-key.pem",
+                                    "default_profile": "standard",
+                                    "profiles": {
+                                        "standard": {
+                                            "positions": ["*"],
+                                            "permissions": {
+                                                "actions": "read",
+                                                "contents": "write",
+                                                "metadata": "read"
+                                            }
+                                        },
+                                        "actions-write": {
+                                            "positions": ["ci_keeper"],
+                                            "permissions": {
+                                                "actions": "write",
+                                                "contents": "write",
+                                                "metadata": "read"
+                                            },
+                                            "repositories": ["repo-a"]
+                                        }
+                                    }
+                                },
+                                "vcs-restricted": {
+                                    "kind": "jwt_exchange_rs256",
+                                    "pem_path": "/srv/secrets/vcs-restricted.pem",
+                                    "profiles": {
+                                        "release": {
+                                            "positions": ["release_bot"],
+                                            "scope_summary": "contents:write"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let ci = collect_doors_from_lock(&lock_packages, Some("ci_keeper"));
+        assert_eq!(ci.len(), 1);
+        assert_eq!(ci[0].door, "vcs-broker");
+        assert_eq!(ci[0].profiles.len(), 1);
+        assert_eq!(ci[0].profiles[0].name, "actions-write");
+        assert_eq!(
+            ci[0].profiles[0].scope_summary.as_deref(),
+            Some("actions:write, contents:write, metadata:read (repos: repo-a)")
+        );
+        let ci_table = format_door_list_table(Some("ci_keeper"), &ci);
+        assert!(ci_table.contains("actions-write"));
+        assert!(ci_table.contains("scopes: actions:write, contents:write, metadata:read (repos: repo-a)"));
+        assert!(!ci_table.contains("/srv/secrets/"));
+
+        let dev = collect_doors_from_lock(&lock_packages, Some("acme_dev"));
+        assert_eq!(dev.len(), 1);
+        assert_eq!(dev[0].profiles.len(), 1);
+        assert_eq!(dev[0].profiles[0].name, "standard");
+        assert_eq!(
+            dev[0].profiles[0].scope_summary.as_deref(),
+            Some("actions:read, contents:write, metadata:read")
+        );
+
+        let rel = collect_doors_from_lock(&lock_packages, Some("release_bot"));
+        assert_eq!(rel.len(), 2);
+        let restricted = rel.iter().find(|d| d.door == "vcs-restricted").unwrap();
+        assert_eq!(restricted.profiles[0].name, "release");
+        assert_eq!(restricted.profiles[0].scope_summary.as_deref(), Some("contents:write"));
     }
 }

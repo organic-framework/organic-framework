@@ -21,7 +21,7 @@ local KUBE_SKIP_VAL = {
   ["--cache-dir"] = true, ["--username"] = true, ["--password"] = true,
 }
 
-local function split_segments(cmd)
+local function split_segments_with_ops(cmd)
   local segs, cur, quote = {}, {}, nil
   local i, n = 1, #cmd
   while i <= n do
@@ -52,7 +52,7 @@ local function split_segments(cmd)
           j = j + 1
         end
         local inner = cmd:sub(start_i, pdepth == 0 and (j - 2) or n)
-        for _, sub in ipairs(split_segments(inner)) do
+        for _, sub in ipairs(split_segments_with_ops(inner)) do
           segs[#segs + 1] = sub
         end
         i = j - 1
@@ -65,7 +65,7 @@ local function split_segments(cmd)
           else j = j + 1 end
         end
         local inner = cmd:sub(i + 1, j - 1)
-        for _, sub in ipairs(split_segments(inner)) do
+        for _, sub in ipairs(split_segments_with_ops(inner)) do
           segs[#segs + 1] = sub
         end
         i = j
@@ -79,21 +79,37 @@ local function split_segments(cmd)
       quote = c; cur[#cur + 1] = c
     elseif c == "\\" and i < n then
       cur[#cur + 1] = c; i = i + 1; cur[#cur + 1] = cmd:sub(i, i)
+    elseif c == "&" and ((i > 1 and cmd:sub(i - 1, i - 1) == ">") or cmd:sub(i + 1, i + 1) == ">") then
+      -- Preserve fd duplications (`2>&1`, `>&2`) and `&>` redirections inside the current segment.
+      cur[#cur + 1] = c
+    elseif c == "|" and i > 1 and cmd:sub(i - 1, i - 1) == ">" then
+      -- Preserve noclobber redirection (`>|`) inside the current segment.
+      cur[#cur + 1] = c
     elseif c == ";" or c == "\n" or c == "(" or c == ")" or c == "`"
            or (c == "$" and cmd:sub(i + 1, i + 1) == "(")
            or c == "&" or c == "|" then
+      local op = c
+      local nxt = cmd:sub(i + 1, i + 1)
+      if (c == "&" or c == "|") and nxt == c then
+        op = c .. c
+        i = i + 1
+      elseif c == "|" and nxt == "&" then
+        op = "|&"
+        i = i + 1
+      elseif c == "$" and nxt == "(" then
+        op = "$("
+        i = i + 1
+      end
       local s = table.concat(cur):match("^%s*(.-)%s*$")
-      if s ~= "" then segs[#segs + 1] = s end
+      if s ~= "" then segs[#segs + 1] = { text = s, op = op } end
       cur = {}
-      if (c == "&" or c == "|") and cmd:sub(i + 1, i + 1) == c then i = i + 1
-      elseif c == "$" and cmd:sub(i + 1, i + 1) == "(" then i = i + 1 end
     else
       cur[#cur + 1] = c
     end
     i = i + 1
   end
   local tail = table.concat(cur):match("^%s*(.-)%s*$")
-  if tail ~= "" then segs[#segs + 1] = tail end
+  if tail ~= "" then segs[#segs + 1] = { text = tail, op = nil } end
   return segs
 end
 
@@ -702,6 +718,494 @@ local function extract_write_targets(base, rest)
   return nil
 end
 
+-- Built-in deterministic PreToolUse guards: OF-SECRET-DIFF and OF-SECRET-DUMP.
+local SECRET_DATA_EXTS = {
+  yaml = true, yml = true, json = true, toml = true, env = true,
+  txt = true, ini = true, cfg = true, conf = true, properties = true, xml = true,
+}
+local SECRET_ARTIFACT_EXTS = {
+  pem = true, key = true, p12 = true, pfx = true, jks = true,
+  tfstate = true, tfvars = true, token = true, kubeconfig = true,
+}
+local SECRET_SSH_KEYS = {
+  id_rsa = true, id_ed25519 = true, id_ecdsa = true, id_dsa = true,
+}
+local DIFF_META_FLAGS = {
+  ["--stat"] = true, ["--name-only"] = true, ["--name-status"] = true,
+  ["--numstat"] = true, ["--shortstat"] = true, ["--summary"] = true,
+  ["--no-patch"] = true, ["-s"] = true, ["--dirstat"] = true, ["--raw"] = true,
+}
+local DIFF_SKIP_VAL_FLAGS = {
+  ["-n"] = true, ["--max-count"] = true, ["--format"] = true, ["--pretty"] = true,
+  ["--author"] = true, ["--committer"] = true, ["--grep"] = true,
+  ["--since"] = true, ["--after"] = true, ["--until"] = true, ["--before"] = true,
+  ["-U"] = true, ["--unified"] = true, ["-S"] = true, ["-G"] = true,
+}
+local DIFF_FILTER_CMDS = {
+  grep = true, egrep = true, fgrep = true, rg = true, ripgrep = true,
+  awk = true, gawk = true, mawk = true, nawk = true,
+}
+local SECRET_DIFF_KEYWORDS = {
+  "token", "secret", "key", "password", "passwd", "private_key", "api_key", "bearer",
+}
+local DOCKER_GLOBAL_VAL_FLAGS = {
+  ["-H"] = true, ["--host"] = true, ["--context"] = true, ["-c"] = true,
+  ["--config"] = true, ["-l"] = true, ["--log-level"] = true,
+  ["--tlscacert"] = true, ["--tlscert"] = true, ["--tlskey"] = true,
+  ["--url"] = true, ["--identity"] = true, ["--connection"] = true,
+}
+
+local function unwrap_door_env(base, rest, ci)
+  if (base == "of-rs" or base == "of") and rest[2] == "door" and rest[3] == "env" then
+    for j = 4, #rest - 1 do
+      if rest[j] == "--" then
+        local inner_toks = {}
+        for k = j + 1, #rest do inner_toks[#inner_toks + 1] = rest[k] end
+        local _, inner_rest = strip_env_and_wrappers(inner_toks)
+        local ih = inner_rest[1]
+        if ih then
+          local ib = ih:match("([^/]+)$") or ih
+          if ci then ib = ib:lower() end
+          return ib, inner_rest
+        end
+        break
+      end
+    end
+  end
+  return base, rest
+end
+
+local function is_secret_basename(b)
+  if b == "" then return false end
+  if b == ".env" or b:match("^%.env%.[a-z0-9_.-]+$") then return true end
+  if SECRET_SSH_KEYS[b] then return true end
+  if b == "credentials" or b == ".credentials" or b == "kubeconfig" then return true end
+  if b:match("%.tfstate%.backup$") then return true end
+  local ext = b:match("%.([a-z0-9]+)$")
+  if ext and SECRET_ARTIFACT_EXTS[ext] then return true end
+  if ext and SECRET_DATA_EXTS[ext] then
+    if b:match("^credentials%.[a-z0-9]+$") then return true end
+    if b:match("^secrets?%.[a-z0-9]+$") then return true end
+    if b:match("%.secrets?%.[a-z0-9]+$") then return true end
+    if b:match("^tokens?%.[a-z0-9]+$") then return true end
+    if b:match("%.tokens?%.[a-z0-9]+$") then return true end
+  end
+  return false
+end
+
+local function is_secret_filename(tok)
+  if type(tok) ~= "string" or tok == "" then return false end
+  local candidates = { tok }
+  local cleaned = tok:gsub("^:%([^)]*%)", "")
+  if cleaned ~= tok then candidates[#candidates + 1] = cleaned end
+  local colon = cleaned:find(":", 1, true)
+  if colon and colon < #cleaned then
+    candidates[#candidates + 1] = cleaned:sub(colon + 1)
+  end
+  for _, cand in ipairs(candidates) do
+    local p = cand:gsub("^:/+", ""):gsub("^%./+", ""):lower()
+    local b = p:match("([^/]+)$") or p
+    if is_secret_basename(b) then return true end
+  end
+  return false
+end
+
+local function classify_diff_segment(base, rest, cwd, home)
+  local eff = effective_args(base, rest, cwd, home)
+  local sub = eff[2]
+  if base == "git" and (sub == "diff" or sub == "show") then
+    local has_meta, explicit_patch, secret_hit = false, false, nil
+    local after_dash, skip_next = false, false
+    for j = 3, #eff do
+      local a = eff[j]
+      if skip_next then
+        skip_next = false
+      elseif not after_dash and a == "--" then
+        after_dash = true
+      elseif not after_dash and a:sub(1, 1) == "-" then
+        if a == "-p" or a == "--patch" or a == "-u" or a == "--patch-with-raw" or a == "--patch-with-stat" then
+          explicit_patch = true
+        elseif DIFF_META_FLAGS[a] or a:sub(1, 7) == "--stat=" or a:sub(1, 10) == "--dirstat=" then
+          has_meta = true
+        elseif DIFF_SKIP_VAL_FLAGS[a] then
+          skip_next = true
+        end
+      else
+        if not secret_hit and is_secret_filename(a) then
+          secret_hit = a
+        end
+      end
+    end
+    if has_meta and not explicit_patch then
+      return false, nil
+    end
+    return true, secret_hit
+  elseif base == "git" and sub == "log" then
+    local has_patch, no_patch, secret_hit = false, false, nil
+    local after_dash, skip_next = false, false
+    for j = 3, #eff do
+      local a = eff[j]
+      if skip_next then
+        skip_next = false
+      elseif not after_dash and a == "--" then
+        after_dash = true
+      elseif not after_dash and a:sub(1, 1) == "-" then
+        if a == "-p" or a == "--patch" or a == "-u" or a == "--patch-with-raw" or a == "--patch-with-stat" then
+          has_patch = true
+        elseif a == "--no-patch" or a == "-s" then
+          no_patch = true
+        elseif DIFF_SKIP_VAL_FLAGS[a] then
+          skip_next = true
+        end
+      else
+        if not secret_hit and is_secret_filename(a) then
+          secret_hit = a
+        end
+      end
+    end
+    if has_patch and not no_patch then
+      return true, secret_hit
+    end
+    return false, nil
+  elseif base == "gh" and sub == "pr" and eff[3] == "diff" then
+    local has_meta, explicit_patch = false, false
+    for j = 4, #eff do
+      local a = eff[j]
+      if a == "--patch" then
+        explicit_patch = true
+      elseif DIFF_META_FLAGS[a] then
+        has_meta = true
+      end
+    end
+    if has_meta and not explicit_patch then
+      return false, nil
+    end
+    return true, nil
+  end
+  return false, nil
+end
+
+local function pattern_matches_removed_line(pat)
+  if type(pat) ~= "string" or pat == "" then return false end
+  local i, n = 1, #pat
+  while i <= n do
+    local c = pat:sub(i, i)
+    if c == "^" then
+      local prev = (i > 1) and pat:sub(i - 1, i - 1) or ""
+      if prev ~= "[" and prev ~= "\\" then
+        local tail = pat:sub(i + 1)
+        if tail:sub(1, 1) == "-" or tail:sub(1, 2) == "\\-" then
+          return true
+        elseif tail:sub(1, 1) == "[" and tail:sub(2, 2) ~= "^" then
+          local close = tail:find("]", 2, true)
+          if close then
+            local cls = tail:sub(2, close - 1)
+            if cls:find("-", 1, true) then return true end
+          end
+        elseif tail:sub(1, 1) == "(" then
+          local close = tail:find(")", 2, true)
+          if close then
+            local grp = tail:sub(2, close - 1)
+            grp = grp:gsub("^%?:?", "")
+            for alt in grp:gmatch("[^|]+") do
+              if alt == "-" or alt == "\\-" then return true end
+            end
+          end
+        end
+      end
+    end
+    i = i + 1
+  end
+  return false
+end
+
+local function pattern_has_secret_keyword(pat)
+  if type(pat) ~= "string" or pat == "" then return false end
+  local low = pat:lower()
+  for _, kw in ipairs(SECRET_DIFF_KEYWORDS) do
+    if low:find(kw, 1, true) then return true end
+  end
+  return false
+end
+
+local function analyze_diff_filter(base, rest)
+  local b = base:lower()
+  if not DIFF_FILTER_CMDS[b] then return nil end
+  local is_awk = (b == "awk" or b == "gawk" or b == "mawk" or b == "nawk")
+  local count_only = false
+  local patterns = {}
+  local has_explicit_pat = false
+
+  if is_awk then
+    local j = 2
+    local end_opts = false
+    while j <= #rest do
+      local a = rest[j]
+      if end_opts then
+        patterns[#patterns + 1] = a
+        break
+      elseif a == "--" then
+        end_opts = true
+        j = j + 1
+      elseif a == "-F" or a == "-v" or a == "-f" or a == "-W"
+             or a == "--field-separator" or a == "--assign" or a == "--file" then
+        j = j + 2
+      elseif a:sub(1, 1) == "-" and #a > 1 then
+        j = j + 1
+      else
+        patterns[#patterns + 1] = a
+        break
+      end
+    end
+  else
+    local j = 2
+    local end_opts = false
+    local skip_next_val = {
+      ["-f"] = true, ["--file"] = true, ["-m"] = true, ["--max-count"] = true,
+      ["-A"] = true, ["--after-context"] = true, ["-B"] = true, ["--before-context"] = true,
+      ["-C"] = true, ["--context"] = true, ["-g"] = true, ["--glob"] = true,
+      ["-t"] = true, ["--type"] = true, ["-T"] = true, ["--type-not"] = true,
+      ["--color"] = true, ["--colour"] = true, ["--label"] = true,
+    }
+    while j <= #rest do
+      local a = rest[j]
+      if end_opts then
+        if not has_explicit_pat then
+          patterns[#patterns + 1] = a
+          has_explicit_pat = true
+        end
+        j = j + 1
+      elseif a == "--" then
+        end_opts = true
+        j = j + 1
+      elseif a == "--count" or a == "--count-matches" then
+        count_only = true
+        j = j + 1
+      elseif a == "-e" or a == "--regexp" then
+        if rest[j + 1] then
+          patterns[#patterns + 1] = rest[j + 1]
+          has_explicit_pat = true
+        end
+        j = j + 2
+      elseif a:sub(1, 9) == "--regexp=" then
+        patterns[#patterns + 1] = a:sub(10)
+        has_explicit_pat = true
+        j = j + 1
+      elseif skip_next_val[a] then
+        j = j + 2
+      elseif a:sub(1, 2) == "--" then
+        j = j + 1
+      elseif a:sub(1, 1) == "-" and #a > 1 then
+        local k = 2
+        local consumed_next = false
+        while k <= #a do
+          local fl = a:sub(k, k)
+          if fl == "c" then
+            count_only = true
+          elseif fl == "e" then
+            if k < #a then
+              patterns[#patterns + 1] = a:sub(k + 1)
+              has_explicit_pat = true
+            elseif rest[j + 1] then
+              patterns[#patterns + 1] = rest[j + 1]
+              has_explicit_pat = true
+              consumed_next = true
+            end
+            break
+          elseif fl == "f" or fl == "m" or fl == "A" or fl == "B" or fl == "C"
+                 or fl == "g" or fl == "t" or fl == "T" or fl == "d" or fl == "D" then
+            if k == #a then consumed_next = true end
+            break
+          end
+          k = k + 1
+        end
+        j = j + (consumed_next and 2 or 1)
+      else
+        if not has_explicit_pat then
+          patterns[#patterns + 1] = a
+          has_explicit_pat = true
+        end
+        j = j + 1
+      end
+    end
+  end
+
+  local has_removed, has_secret = false, false
+  for _, pat in ipairs(patterns) do
+    if pattern_matches_removed_line(pat) then has_removed = true end
+    if pattern_has_secret_keyword(pat) then has_secret = true end
+  end
+  return {
+    is_filter = true,
+    count_only = count_only,
+    has_removed = has_removed,
+    has_secret = has_secret,
+  }
+end
+
+local function is_k8s_secret_resource(res)
+  if type(res) ~= "string" or res == "" then return false end
+  for part in res:lower():gmatch("[^,]+") do
+    local kind = part:match("^([^/]+)") or part
+    if kind == "secret" or kind == "secrets" or kind == "secret.v1." or kind == "secrets.v1." then
+      return true
+    end
+  end
+  return false
+end
+
+local function check_secret_dump(base, rest)
+  local b = base:lower()
+  if b == "kubectl" then
+    local verb, resource, out_fmt, has_template = nil, nil, nil, false
+    local j = 2
+    while j <= #rest do
+      local a = rest[j]
+      if a == "-o" or a == "--output" then
+        out_fmt = rest[j + 1] or ""
+        j = j + 2
+      elseif a:sub(1, 3) == "-o=" then
+        out_fmt = a:sub(4)
+        j = j + 1
+      elseif a:sub(1, 2) == "-o" and #a > 2 then
+        out_fmt = a:sub(3)
+        j = j + 1
+      elseif a:sub(1, 9) == "--output=" then
+        out_fmt = a:sub(10)
+        j = j + 1
+      elseif a == "--template" then
+        has_template = true
+        j = j + 2
+      elseif a:sub(1, 11) == "--template=" then
+        has_template = true
+        j = j + 1
+      elseif KUBE_SKIP_VAL[a] then
+        j = j + 2
+      elseif a:sub(1, 1) == "-" then
+        j = j + 1
+      else
+        if not verb then
+          verb = a:lower()
+        elseif not resource then
+          resource = a
+        end
+        j = j + 1
+      end
+    end
+    if verb == "get" and is_k8s_secret_resource(resource) then
+      local fmt = out_fmt and out_fmt:lower() or nil
+      if has_template and fmt ~= "name" then
+        return {
+          decision = "deny",
+          rule = "OF-SECRET-DUMP",
+          reason = "dumping raw Kubernetes secret payloads via --template is denied; use `kubectl get secrets`, `-o name`, `kubectl describe secret`, or `-o jsonpath='{.metadata...}'` instead",
+        }
+      end
+      if fmt and fmt ~= "" and fmt ~= "name" and fmt ~= "wide" then
+        if fmt:sub(1, 9) == "jsonpath=" then
+          local jp = fmt:sub(10)
+          local safe_meta = jp:find("%.metadata") ~= nil
+            and jp:find("%.data") == nil
+            and jp:find("%.stringdata") == nil
+          if not safe_meta then
+            return {
+              decision = "deny",
+              rule = "OF-SECRET-DUMP",
+              reason = "dumping Kubernetes secret data via jsonpath is denied; restrict jsonpath to `.metadata` fields or use `-o name` / `kubectl describe secret`",
+            }
+          end
+        elseif fmt == "yaml" or fmt == "json"
+            or fmt:sub(1, 11) == "go-template"
+            or fmt:sub(1, 8) == "jsonpath"
+            or fmt:sub(1, 14) == "custom-columns"
+            or fmt == "template" or fmt == "templatefile" then
+          return {
+            decision = "deny",
+            rule = "OF-SECRET-DUMP",
+            reason = "dumping raw Kubernetes secret payloads (`-o " .. out_fmt .. "`) is denied; use `kubectl get secrets`, `-o name`, `kubectl describe secret`, or `-o jsonpath='{.metadata...}'` instead",
+          }
+        end
+      end
+    end
+  elseif b == "docker" or b == "podman" then
+    local j = 2
+    local sub1, sub2 = nil, nil
+    while j <= #rest do
+      local a = rest[j]
+      if DOCKER_GLOBAL_VAL_FLAGS[a] then
+        j = j + 2
+      elseif a:sub(1, 1) == "-" then
+        j = j + 1
+      else
+        sub1 = a:lower()
+        j = j + 1
+        break
+      end
+    end
+    local args_start = nil
+    if sub1 == "inspect" then
+      args_start = j
+    elseif sub1 == "container" then
+      while j <= #rest do
+        local a = rest[j]
+        if a:sub(1, 1) ~= "-" then
+          sub2 = a:lower()
+          j = j + 1
+          break
+        end
+        j = j + 1
+      end
+      if sub2 == "inspect" then
+        args_start = j
+      end
+    end
+    if args_start then
+      local fmt_val = nil
+      local k = args_start
+      while k <= #rest do
+        local a = rest[k]
+        if a == "--help" or a == "-h" then
+          return nil
+        elseif a == "--format" or a == "-f" then
+          fmt_val = rest[k + 1] or ""
+          k = k + 2
+        elseif a:sub(1, 9) == "--format=" then
+          fmt_val = a:sub(10)
+          k = k + 1
+        elseif a:sub(1, 3) == "-f=" then
+          fmt_val = a:sub(4)
+          k = k + 1
+        elseif a:sub(1, 2) == "-f" and #a > 2 then
+          fmt_val = a:sub(3)
+          k = k + 1
+        else
+          k = k + 1
+        end
+      end
+      if not fmt_val or fmt_val == "" then
+        return {
+          decision = "deny",
+          rule = "OF-SECRET-DUMP",
+          reason = "raw `" .. b .. " inspect` without `--format` dumps full Config.Env secrets; pass `--format '{{.State.Status}}'` (or another non-Env field)",
+        }
+      end
+      local low_fmt = fmt_val:lower()
+      if low_fmt:find("%.config%.env")
+         or low_fmt:match("{{%s*%.%s*}}")
+         or low_fmt:match("{{%s*json%s+%.%s*}}")
+         or low_fmt:match("{{%s*%.config%s*}}")
+         or low_fmt:match("{{%s*json%s+%.config%s*}}") then
+        return {
+          decision = "deny",
+          rule = "OF-SECRET-DUMP",
+          reason = "`" .. b .. " inspect` format exposes container environment secrets (`.Config.Env`); inspect specific non-secret fields like `{{.State.Status}}`, `{{.Image}}`, or `{{.Id}}` instead",
+        }
+      end
+    end
+  end
+  return nil
+end
+
 local function check_inner(cmd, rules, grants, ctx, depth)
   if type(cmd) ~= "string" or cmd == "" then return nil end
   if depth > 3 then
@@ -718,13 +1222,19 @@ local function check_inner(cmd, rules, grants, ctx, depth)
   local access_cfg = (ctx and ctx.access) or (ctx and type(ctx.configs) == "table" and ctx.configs["config/access.lua"]) or nil
   local ci = rules and rules.case_insensitive == true
   local deny_read_except = rules and rules.deny_read_except or nil
+  local secret_guards_enabled = not (rules and rules.disable_builtin_secret_guards == true)
   local cmd_rules = {}
   for _, r in ipairs((rules and rules.command_rules) or {}) do cmd_rules[#cmd_rules + 1] = r end
   for _, r in ipairs((rules and rules.deny_commands) or {}) do cmd_rules[#cmd_rules + 1] = r end
   local checked_read = {}
   local checked_write = {}
+  local diff_pipe_active = false
+  local diff_pipe_saw_removed = false
 
-  for _, seg in ipairs(split_segments(cmd)) do
+  for _, seg_item in ipairs(split_segments_with_ops(cmd)) do
+    local seg = seg_item.text
+    local seg_op = seg_item.op
+    local is_pipe_out = (seg_op == "|" or seg_op == "|&")
     local toks, write_targets = tokenize(seg)
     local env, rest = strip_env_and_wrappers(toks)
 
@@ -781,6 +1291,52 @@ local function check_inner(cmd, rules, grants, ctx, depth)
         end
       end
 
+      -- Built-in deterministic secret diff & secret dump guards (enabled by default).
+      if secret_guards_enabled then
+        local eff_base, eff_rest = unwrap_door_env(base, rest, ci)
+        local is_diff, secret_target = classify_diff_segment(eff_base, eff_rest, cwd, home)
+        if is_diff then
+          if secret_target then
+            return {
+              decision = "deny",
+              rule = "OF-SECRET-DIFF",
+              reason = "diff/show/patch targeting secret-bearing file (" .. secret_target .. ") is denied; use --stat / --name-only, count matches (grep -c), or inspect added lines only (grep -E '^\\+[^+]')",
+            }
+          end
+          diff_pipe_active = is_pipe_out
+          diff_pipe_saw_removed = false
+        elseif diff_pipe_active then
+          local filt = analyze_diff_filter(eff_base, eff_rest)
+          if filt and filt.is_filter then
+            if filt.count_only then
+              diff_pipe_active = false
+              diff_pipe_saw_removed = false
+            else
+              if (filt.has_removed and filt.has_secret) or (diff_pipe_saw_removed and filt.has_secret) then
+                return {
+                  decision = "deny",
+                  rule = "OF-SECRET-DIFF",
+                  reason = "filtering removed diff lines for secret keywords is denied; use --stat / --name-only, count matches (grep -c), or inspect added lines only (grep -E '^\\+[^+]')",
+                }
+              end
+              if filt.has_removed then
+                diff_pipe_saw_removed = true
+              end
+              diff_pipe_active = is_pipe_out
+            end
+          else
+            diff_pipe_active = is_pipe_out
+            if not is_pipe_out then diff_pipe_saw_removed = false end
+          end
+        else
+          diff_pipe_active = false
+          diff_pipe_saw_removed = false
+        end
+
+        local dump_res = check_secret_dump(eff_base, eff_rest)
+        if dump_res then return dump_res end
+      end
+
       for _, rule in ipairs(cmd_rules) do
         local reason = match_rule(rule, base, env, rest, seg, cwd, home, position, access_cfg)
         if reason then
@@ -834,6 +1390,9 @@ local function check_inner(cmd, rules, grants, ctx, depth)
 
       local gres = check_grants(base, rest, grants, position, now_iso)
       if gres then return gres end
+    else
+      diff_pipe_active = false
+      diff_pipe_saw_removed = false
     end
   end
   return nil
