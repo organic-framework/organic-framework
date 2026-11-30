@@ -559,11 +559,8 @@ fn eval_waiting_contact(
         return Ok(());
     }
     match (last_out, last_in) {
-        (None, _) => bail!(
-            "cannot declare waiting on '{target}': no outbound message from '{pos}' to '{target}' (or open ask); run `of send {target} \"…\"` first so '{target}' is notified (or pass --force)"
-        ),
-        (Some(out_ts), Some(in_ts)) if in_ts > out_ts => bail!(
-            "cannot declare waiting on '{target}': '{target}' sent the latest message and you have not replied; run `of send {target} \"…\"` first so '{target}' knows you are waiting (or pass --force)"
+        (None, None) => bail!(
+            "cannot declare waiting on '{target}': no prior message exchange between '{pos}' and '{target}' (or open ask); run `of send {target} \"…\"` first so '{target}' is notified (or pass --force)"
         ),
         _ => Ok(()),
     }
@@ -2976,25 +2973,23 @@ mod tests {
     }
 
     #[test]
-    fn eval_waiting_contact_catches_silent_and_unreplied_waits() {
-        // No outbound message and no open ask -> refused
-        let err_none = eval_waiting_contact("obs_keeper", "org_keeper", None, Some(100.0), false)
+    fn eval_waiting_contact_allows_any_prior_exchange_and_blocks_blind_waits() {
+        // Zero prior contact in either direction and no open ask -> refused
+        let err_none = eval_waiting_contact("obs_keeper", "org_keeper", None, None, false)
             .unwrap_err()
             .to_string();
         assert!(err_none.contains("of send org_keeper"));
 
-        // Peer sent a newer message than our last outbound message -> refused
-        let err_unreplied =
-            eval_waiting_contact("obs_keeper", "org_keeper", Some(90.0), Some(100.0), false)
-                .unwrap_err()
-                .to_string();
-        assert!(err_unreplied.contains("have not replied"));
+        // Peer sent a message (e.g. interim status update) -> allowed without forcing a wasteful ack
+        assert!(eval_waiting_contact("obs_keeper", "org_keeper", None, Some(100.0), false).is_ok());
+        assert!(eval_waiting_contact("obs_keeper", "org_keeper", Some(90.0), Some(100.0), false).is_ok());
 
         // We sent the latest message -> allowed
         assert!(eval_waiting_contact("obs_keeper", "org_keeper", Some(120.0), Some(100.0), false).is_ok());
         assert!(eval_waiting_contact("obs_keeper", "org_keeper", Some(120.0), None, false).is_ok());
-        // Open ask to the peer -> allowed
-        assert!(eval_waiting_contact("obs_keeper", "org_keeper", None, Some(100.0), true).is_ok());
+
+        // Open ask to the peer -> allowed even with zero prior messages
+        assert!(eval_waiting_contact("obs_keeper", "org_keeper", None, None, true).is_ok());
     }
 
     #[test]

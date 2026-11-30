@@ -7,8 +7,10 @@
 //! - Verifies SHA-256 digests of active package `.lua` files, `settings`, `configs`, and `extensions`.
 
 use crate::{
-    collect_verified_lib_sources, eval_call, file_digest, find_command, grants::load_active_grants,
-    read_lock, read_regular_string, safe_join_rel, verify_entry_settings_and_configs, FILE_MAX,
+    collect_verified_lib_sources, collect_verified_lib_sources_for_hook, entry_is_security_package,
+    eval_call, file_digest, find_command, grants::load_active_grants,
+    is_security_critical_lock_path, read_lock, read_regular_string, safe_join_rel,
+    verify_entry_settings_and_configs, verify_entry_settings_and_configs_for_hook, FILE_MAX,
 };
 use anyhow::{bail, Result};
 use chrono::Utc;
@@ -144,6 +146,7 @@ struct ExtItem {
     rel: String,
     digest: String,
     settings: Value,
+    security_critical: bool,
 }
 
 struct HookBundle {
@@ -152,12 +155,21 @@ struct HookBundle {
     subs: Value,
     pkg_configs: Value,
     extensions: Vec<ExtItem>,
+    warnings: Vec<Value>,
 }
 
 fn load_hook_bundle(project: &Path, lock: &Value) -> Result<HookBundle> {
+    let mut warnings: Vec<Value> = Vec::new();
     let (bus_pkg, _) = find_command(lock, "hook")?;
-    verify_entry_settings_and_configs(project, &bus_pkg, &lock[&bus_pkg])?;
-    let bus_files = collect_verified_lib_sources(project, lock, &bus_pkg, "hooks")?;
+    verify_entry_settings_and_configs_for_hook(
+        project,
+        &bus_pkg,
+        &lock[&bus_pkg],
+        true,
+        &mut warnings,
+    )?;
+    let bus_files =
+        collect_verified_lib_sources_for_hook(project, lock, &bus_pkg, "hooks", true, &mut warnings)?;
     let mut files = bus_files.clone();
 
     let mut subs: Vec<(i64, String, String, Value)> = Vec::new();
@@ -174,15 +186,24 @@ fn load_hook_bundle(project: &Path, lock: &Value) -> Result<HookBundle> {
             if pkg_subs.is_empty() {
                 continue;
             }
-            let (cfgs, primary) = verify_entry_settings_and_configs(project, pkg_name, entry)?;
+            let is_sec_pkg = entry_is_security_package(entry);
+            let (cfgs, primary) = verify_entry_settings_and_configs_for_hook(
+                project,
+                pkg_name,
+                entry,
+                is_sec_pkg,
+                &mut warnings,
+            )?;
             let pkg_settings = entry.pointer("/settings/values").cloned().unwrap_or_else(|| json!({}));
 
             if loaded.insert(pkg_name.clone()) {
-                files.extend(collect_verified_lib_sources(
+                files.extend(collect_verified_lib_sources_for_hook(
                     project,
                     lock,
                     pkg_name,
                     &format!("pkgs/{pkg_name}/lib"),
+                    is_sec_pkg,
+                    &mut warnings,
                 )?);
                 let mut cfg = Map::new();
                 cfg.insert("settings".into(), pkg_settings.clone());
@@ -230,6 +251,7 @@ fn load_hook_bundle(project: &Path, lock: &Value) -> Result<HookBundle> {
                                     rel: rel.to_string(),
                                     digest: dig.to_string(),
                                     settings: pkg_settings.clone(),
+                                    security_critical: is_sec_pkg || is_security_critical_lock_path(rel),
                                 });
                             }
                         }
@@ -246,6 +268,7 @@ fn load_hook_bundle(project: &Path, lock: &Value) -> Result<HookBundle> {
         subs: sub_list,
         pkg_configs: Value::Object(pkg_configs),
         extensions,
+        warnings,
     })
 }
 
@@ -381,6 +404,7 @@ pub fn eval_hook(project: &Path, event: &str, harness: &str, payload: Value) -> 
         }
     };
 
+    let mut warnings = bundle.warnings;
     let home = std::env::var("HOME").unwrap_or_default();
     let cwd = payload
         .get("cwd")
@@ -400,7 +424,7 @@ pub fn eval_hook(project: &Path, event: &str, harness: &str, payload: Value) -> 
         ) {
             Ok(v) => v,
             Err(e) => {
-                return json!({ "decision": "deny", "by": "hook_bus", "rule": "runtime_error", "reason": e.to_string(), "warnings": [], "records": [] });
+                return json!({ "decision": "deny", "by": "hook_bus", "rule": "runtime_error", "reason": e.to_string(), "warnings": warnings, "records": [] });
             }
         };
         let ev_kind = norm_ev.get("event").and_then(|v| v.as_str()).unwrap_or("");
@@ -410,14 +434,30 @@ pub fn eval_hook(project: &Path, event: &str, harness: &str, payload: Value) -> 
             }
             let ep = match safe_join_rel(project, &ext.rel) {
                 Ok(p) => p,
-                Err(e) => return json!({ "decision": "deny", "by": ext.rel, "rule": "lock_drift", "reason": e.to_string(), "event": norm_ev, "warnings": [], "records": [] }),
+                Err(e) => return json!({ "decision": "deny", "by": ext.rel, "rule": "lock_drift", "reason": e.to_string(), "event": norm_ev, "warnings": warnings, "records": [] }),
             };
             let have = file_digest(&ep).unwrap_or_default();
             if have != ext.digest {
-                return json!({ "decision": "deny", "by": ext.rel, "rule": "lock_drift", "reason": format!("{} changed since install", ext.rel), "event": norm_ev, "warnings": [], "records": [] });
+                if ext.security_critical {
+                    return json!({ "decision": "deny", "by": ext.rel, "rule": "lock_drift", "reason": format!("{} changed since install", ext.rel), "event": norm_ev, "warnings": warnings, "records": [] });
+                }
+                warnings.push(json!({
+                    "by": ext.rel,
+                    "rule": "lock_drift",
+                    "reason": format!("{} changed since install (non-security; run `of-rs bench install`)", ext.rel),
+                }));
+                continue;
             }
             let Ok(src) = read_regular_string(&ep, FILE_MAX) else {
-                return json!({ "decision": "deny", "by": ext.rel, "rule": "lock_drift", "reason": format!("cannot read {}", ext.rel), "event": norm_ev, "warnings": [], "records": [] });
+                if ext.security_critical {
+                    return json!({ "decision": "deny", "by": ext.rel, "rule": "lock_drift", "reason": format!("cannot read {}", ext.rel), "event": norm_ev, "warnings": warnings, "records": [] });
+                }
+                warnings.push(json!({
+                    "by": ext.rel,
+                    "rule": "lock_drift",
+                    "reason": format!("cannot read {} (non-security; run `of-rs bench install`)", ext.rel),
+                }));
+                continue;
             };
             let mut ext_files = BTreeMap::new();
             ext_files.insert("ext.lua".into(), src);
@@ -430,13 +470,13 @@ pub fn eval_hook(project: &Path, event: &str, harness: &str, payload: Value) -> 
                         "rule": "org_extension",
                         "reason": out.get("reason").and_then(|v| v.as_str()).unwrap_or("denied by organization extension"),
                         "event": norm_ev,
-                        "warnings": [],
+                        "warnings": warnings,
                         "records": [],
                     });
                 }
                 Err(e) => {
                     if fail_closed {
-                        return json!({ "decision": "deny", "by": format!("extensions/{}", ext.pkg), "rule": "runtime_error", "reason": e.to_string(), "event": norm_ev, "warnings": [], "records": [] });
+                        return json!({ "decision": "deny", "by": format!("extensions/{}", ext.pkg), "rule": "runtime_error", "reason": e.to_string(), "event": norm_ev, "warnings": warnings, "records": [] });
                     }
                 }
                 _ => {}
@@ -455,12 +495,23 @@ pub fn eval_hook(project: &Path, event: &str, harness: &str, payload: Value) -> 
         ctx,
     ];
     match eval_call(bundle.files, DISPATCH_ENTRY_LUA, "run", &args) {
-        Ok(v) => v,
+        Ok(mut v) => {
+            if !warnings.is_empty() {
+                if let Some(obj) = v.as_object_mut() {
+                    let arr = obj.entry("warnings").or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(vec) = arr.as_array_mut() {
+                        vec.extend(warnings);
+                    }
+                }
+            }
+            v
+        }
         Err(e) => {
             if fail_closed {
-                json!({ "decision": "deny", "by": "hook_bus", "rule": "runtime_error", "reason": e.to_string(), "warnings": [], "records": [] })
+                json!({ "decision": "deny", "by": "hook_bus", "rule": "runtime_error", "reason": e.to_string(), "warnings": warnings, "records": [] })
             } else {
-                json!({ "decision": "allow", "warnings": [{ "by": "hook_bus", "rule": "runtime_error", "reason": e.to_string() }], "records": [] })
+                warnings.push(json!({ "by": "hook_bus", "rule": "runtime_error", "reason": e.to_string() }));
+                json!({ "decision": "allow", "warnings": warnings, "records": [] })
             }
         }
     }
@@ -486,4 +537,220 @@ pub fn run_declared_command_with_config(project: &Path, verb: &str, extra_args: 
         "run_command",
         &[Value::String(pkg), Value::String(target), Value::Array(args)],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_digest_with_mode;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn write_file(p: &Path, content: &str) {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    }
+
+    fn setup_hook_project(tag: &str) -> PathBuf {
+        let proj = std::env::temp_dir().join(format!("of-hook-drift-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(&proj).unwrap();
+
+        // Hook bus package
+        let hooks_pkg = proj.join("packages/hook-bus");
+        let norm_lua = r#"
+return {
+  normalize = function(raw_event, payload, harness)
+    return { event = "before_tool", raw_event = raw_event, harness = harness, payload = payload }
+  end,
+}
+"#;
+        let disp_lua = r#"
+return {
+  run = function(event, handlers, ctx)
+    local warnings = {}
+    for _, h in ipairs(handlers or {}) do
+      local r = h.fn(event, ctx)
+      if type(r) == "table" and r.decision == "deny" then
+        return { decision = "deny", by = h.name, rule = r.rule or "guard", reason = r.reason or "denied", warnings = warnings, records = {} }
+      end
+    end
+    return { decision = "allow", warnings = warnings, records = {} }
+  end,
+}
+"#;
+        write_file(&hooks_pkg.join("lib/normalize.lua"), norm_lua);
+        write_file(&hooks_pkg.join("lib/dispatch.lua"), disp_lua);
+
+        // Security package (declares security/rules.lua + config/access.lua + lib/guard.lua + helper)
+        let guard_pkg = proj.join("packages/sec-guard");
+        let guard_lua = r#"
+local helper = require "lib.helper"
+return {
+  check = function(ev, cfg, grants, ctx)
+    return helper.allow()
+  end,
+}
+"#;
+        let helper_lua = r#"
+return {
+  allow = function() return { decision = "allow" } end,
+}
+"#;
+        write_file(&guard_pkg.join("lib/guard.lua"), guard_lua);
+        write_file(&guard_pkg.join("lib/helper.lua"), helper_lua);
+        write_file(&guard_pkg.join("skills/guard_rule/SKILL.md"), "# Guard skill v1\n");
+
+        // Non-security subscribed package
+        let notes_pkg = proj.join("packages/ops-notes");
+        let notes_lua = r#"
+return {
+  observe = function(ev, cfg, grants, ctx)
+    return { decision = "allow" }
+  end,
+}
+"#;
+        write_file(&notes_pkg.join("lib/notes.lua"), notes_lua);
+        write_file(&notes_pkg.join("skills/rollout/SKILL.md"), "# Rollout skill v1\n");
+
+        // Security & non-security configs
+        write_file(&proj.join("security/rules.lua"), "return { deny_read = {} }\n");
+        write_file(&proj.join("config/access.lua"), "return { doors = {} }\n");
+        write_file(&proj.join("config/pr_watch.lua"), "return { repos = {} }\n");
+        write_file(&proj.join("state/rollouts.json"), "{\"active\":[]}\n");
+
+        let lock = json!({
+            "lockfile": 1,
+            "packages": {
+                "hook-bus": {
+                    "source": { "path": "packages/hook-bus" },
+                    "commands": { "hook": { "target": "lib.dispatch:run" } },
+                    "files": {
+                        "lib/normalize.lua": file_digest_with_mode(&hooks_pkg.join("lib/normalize.lua"), true).unwrap(),
+                        "lib/dispatch.lua": file_digest_with_mode(&hooks_pkg.join("lib/dispatch.lua"), true).unwrap(),
+                    }
+                },
+                "sec-guard": {
+                    "source": { "path": "packages/sec-guard" },
+                    "subscriptions": [
+                        { "event": "before_tool", "module": "guard", "target": "lib.guard:check", "priority": 10 }
+                    ],
+                    "declared_configs": ["security/rules.lua", "config/access.lua"],
+                    "configs": {
+                        "security/rules.lua": {
+                            "digest": file_digest(&proj.join("security/rules.lua")).unwrap(),
+                            "values": { "deny_read": [] }
+                        },
+                        "config/access.lua": {
+                            "digest": file_digest(&proj.join("config/access.lua")).unwrap(),
+                            "values": { "doors": {} }
+                        }
+                    },
+                    "files": {
+                        "lib/guard.lua": file_digest_with_mode(&guard_pkg.join("lib/guard.lua"), true).unwrap(),
+                        "lib/helper.lua": file_digest_with_mode(&guard_pkg.join("lib/helper.lua"), true).unwrap(),
+                        "skills/guard_rule/SKILL.md": file_digest_with_mode(&guard_pkg.join("skills/guard_rule/SKILL.md"), true).unwrap(),
+                    }
+                },
+                "ops-notes": {
+                    "source": { "path": "packages/ops-notes" },
+                    "subscriptions": [
+                        { "event": "before_tool", "module": "notes", "target": "lib.notes:observe", "priority": 50 }
+                    ],
+                    "declared_configs": ["config/pr_watch.lua", "state/rollouts.json", "packages/ops-notes/skills/rollout/SKILL.md"],
+                    "configs": {
+                        "config/pr_watch.lua": {
+                            "digest": file_digest(&proj.join("config/pr_watch.lua")).unwrap(),
+                            "values": { "repos": {} }
+                        },
+                        "state/rollouts.json": {
+                            "digest": file_digest(&proj.join("state/rollouts.json")).unwrap(),
+                            "values": { "active": [] }
+                        },
+                        "packages/ops-notes/skills/rollout/SKILL.md": {
+                            "digest": file_digest(&notes_pkg.join("skills/rollout/SKILL.md")).unwrap(),
+                            "values": {}
+                        }
+                    },
+                    "files": {
+                        "lib/notes.lua": file_digest_with_mode(&notes_pkg.join("lib/notes.lua"), true).unwrap(),
+                        "skills/rollout/SKILL.md": file_digest_with_mode(&notes_pkg.join("skills/rollout/SKILL.md"), true).unwrap(),
+                    }
+                }
+            }
+        });
+        write_file(&proj.join("Benchfile.lock"), &(serde_json::to_string_pretty(&lock).unwrap() + "\n"));
+        proj
+    }
+
+    #[test]
+    fn lock_drift_denies_security_files_and_warns_on_non_security_files() {
+        let proj = setup_hook_project("narrow");
+
+        // Clean state: allowed with zero warnings and zero check_lock drift
+        let clean = eval_hook(&proj, "PreToolUse", "test-harness", json!({"tool_name": "Read"}));
+        assert_eq!(clean["decision"], "allow");
+        assert!(clean["warnings"].as_array().unwrap().is_empty());
+        assert!(crate::bench::check_lock(&proj).unwrap().is_empty());
+
+        // (b) Modifying non-security files (skills, state/rollouts.json, config/pr_watch.lua)
+        // must NOT hard-abort eval_hook, while check_lock stays strict across all locked files.
+        write_file(&proj.join("packages/sec-guard/skills/guard_rule/SKILL.md"), "# Guard skill v2\n");
+        write_file(&proj.join("packages/ops-notes/skills/rollout/SKILL.md"), "# Rollout skill v2\n");
+        write_file(&proj.join("state/rollouts.json"), "{\"active\":[\"r1\"]}\n");
+        write_file(&proj.join("config/pr_watch.lua"), "return { repos = { \"demo\" } }\n");
+
+        let non_sec = eval_hook(&proj, "PreToolUse", "test-harness", json!({"tool_name": "Read"}));
+        assert_eq!(non_sec["decision"], "allow", "non-security drift must not hard-deny: {non_sec}");
+        let warns = non_sec["warnings"].as_array().unwrap();
+        assert!(
+            warns.iter().any(|w| w["rule"] == "lock_drift" && w["reason"].as_str().unwrap_or("").contains("state/rollouts.json")),
+            "expected non-blocking lock_drift warning for state/rollouts.json, got {warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w["rule"] == "lock_drift" && w["reason"].as_str().unwrap_or("").contains("SKILL.md")),
+            "expected non-blocking lock_drift warning for SKILL.md, got {warns:?}"
+        );
+
+        // `of-rs bench check` (`check_lock`) still reports full drift across all modified files
+        let full_drift = crate::bench::check_lock(&proj).unwrap();
+        assert!(
+            full_drift.len() >= 4,
+            "check_lock must stay strict across all locked files, got {full_drift:?}"
+        );
+
+        // (a1) Modifying security/rules.lua MUST hard-deny with lock_drift
+        let orig_rules = fs::read_to_string(proj.join("security/rules.lua")).unwrap();
+        write_file(&proj.join("security/rules.lua"), "return { deny_read = { \"/secret\" } }\n");
+        let deny_rules = eval_hook(&proj, "PreToolUse", "test-harness", json!({"tool_name": "Read"}));
+        assert_eq!(deny_rules["decision"], "deny");
+        assert_eq!(deny_rules["rule"], "lock_drift");
+        assert!(deny_rules["reason"].as_str().unwrap_or("").contains("security/rules.lua"));
+        write_file(&proj.join("security/rules.lua"), &orig_rules);
+
+        // (a2) Modifying config/access.lua MUST hard-deny with lock_drift
+        let orig_access = fs::read_to_string(proj.join("config/access.lua")).unwrap();
+        write_file(&proj.join("config/access.lua"), "return { doors = { x = true } }\n");
+        let deny_access = eval_hook(&proj, "PreToolUse", "test-harness", json!({"tool_name": "Read"}));
+        assert_eq!(deny_access["decision"], "deny");
+        assert_eq!(deny_access["rule"], "lock_drift");
+        assert!(deny_access["reason"].as_str().unwrap_or("").contains("config/access.lua"));
+        write_file(&proj.join("config/access.lua"), &orig_access);
+
+        // (a3) Modifying ANY Lua file in a security package MUST hard-deny with lock_drift
+        let orig_helper = fs::read_to_string(proj.join("packages/sec-guard/lib/helper.lua")).unwrap();
+        write_file(
+            &proj.join("packages/sec-guard/lib/helper.lua"),
+            "return { allow = function() return { decision = \"allow\" } end }\n-- edited\n",
+        );
+        let deny_helper = eval_hook(&proj, "PreToolUse", "test-harness", json!({"tool_name": "Read"}));
+        assert_eq!(deny_helper["decision"], "deny");
+        assert_eq!(deny_helper["rule"], "lock_drift");
+        assert!(deny_helper["reason"].as_str().unwrap_or("").contains("sec-guard/lib/helper.lua"));
+        write_file(&proj.join("packages/sec-guard/lib/helper.lua"), &orig_helper);
+
+        let _ = fs::remove_dir_all(&proj);
+    }
 }

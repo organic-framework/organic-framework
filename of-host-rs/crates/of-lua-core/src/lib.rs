@@ -195,11 +195,81 @@ pub fn find_command(lock: &JsonValue, verb: &str) -> Result<(String, String)> {
     bail!("no installed package provides command \"{verb}\"")
 }
 
-/// Verify SHA-256 of settings + declared/locked `configs` for a single package entry.
+/// Returns true if `rel` is a security-critical path whose drift must hard-deny in `of-hook`.
+///
+/// Package-agnostic: checks generic security paths (`Benchfile`, `Benchfile.toml`, `Benchfile.lock`,
+/// `security/**`, `config/access.lua`, and `*/guard.lua`). Non-security files (skills, docs, briefs,
+/// non-security configs, `state/**`, etc.) emit non-blocking warnings in `of-hook` while
+/// `of-rs bench check` continues to enforce strict lock verification across all locked files.
+pub fn is_security_critical_lock_path(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    let p = norm.trim_start_matches("./");
+    if matches!(p, "Benchfile" | "Benchfile.toml" | "Benchfile.lock" | "config/access.lua") {
+        return true;
+    }
+    if p.starts_with("security/") {
+        return true;
+    }
+    if p == "guard.lua" || p.ends_with("/guard.lua") {
+        return true;
+    }
+    false
+}
+
+/// Returns true if a locked package entry participates in security enforcement (declares a
+/// security-critical config such as `security/**` or `config/access.lua`, or ships `*/guard.lua`).
+pub fn entry_is_security_package(entry: &JsonValue) -> bool {
+    if let Some(decl) = entry.get("declared_configs").and_then(|v| v.as_array()) {
+        if decl
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(is_security_critical_lock_path)
+        {
+            return true;
+        }
+    }
+    if let Some(cfgs) = entry.get("configs").and_then(|v| v.as_object()) {
+        if cfgs.keys().any(|k| is_security_critical_lock_path(k)) {
+            return true;
+        }
+    }
+    if let Some(files) = entry.get("files").and_then(|v| v.as_object()) {
+        if files.keys().any(|k| is_security_critical_lock_path(k)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verify SHA-256 of settings + declared/locked `configs` for a single package entry (strict).
 pub fn verify_entry_settings_and_configs(
     project: &Path,
     pkg_name: &str,
     entry: &JsonValue,
+) -> Result<(Map<String, JsonValue>, Option<JsonValue>)> {
+    verify_entry_settings_and_configs_impl(project, pkg_name, entry, false, None)
+}
+
+/// Hook-runtime variant of `verify_entry_settings_and_configs`: hard-denies on
+/// security-critical config paths (`is_security_critical_lock_path`) and on settings drift for
+/// security/hook-bus packages (`strict_settings`), while recording non-blocking `lock_drift`
+/// warnings for non-security paths and continuing with locked config values.
+pub fn verify_entry_settings_and_configs_for_hook(
+    project: &Path,
+    pkg_name: &str,
+    entry: &JsonValue,
+    strict_settings: bool,
+    warnings: &mut Vec<JsonValue>,
+) -> Result<(Map<String, JsonValue>, Option<JsonValue>)> {
+    verify_entry_settings_and_configs_impl(project, pkg_name, entry, strict_settings, Some(warnings))
+}
+
+fn verify_entry_settings_and_configs_impl(
+    project: &Path,
+    pkg_name: &str,
+    entry: &JsonValue,
+    strict_settings: bool,
+    mut hook_warnings: Option<&mut Vec<JsonValue>>,
 ) -> Result<(Map<String, JsonValue>, Option<JsonValue>)> {
     if !valid_pkg_name(pkg_name) {
         bail!("invalid package name: {pkg_name:?}");
@@ -210,7 +280,18 @@ pub fn verify_entry_settings_and_configs(
     let s_want = entry.pointer("/settings/digest").and_then(|v| v.as_str());
     let s_have = if s_path.exists() { Some(file_digest(&s_path)?) } else { None };
     if s_have.as_deref() != s_want {
-        bail!("{s_rel} changed since install (run `of-rs bench install`)");
+        if let Some(warns) = hook_warnings.as_deref_mut() {
+            if strict_settings || is_security_critical_lock_path(&s_rel) {
+                bail!("{s_rel} changed since install (run `of-rs bench install`)");
+            }
+            warns.push(serde_json::json!({
+                "by": "hook_bus",
+                "rule": "lock_drift",
+                "reason": format!("{s_rel} changed since install (non-security; run `of-rs bench install`)"),
+            }));
+        } else {
+            bail!("{s_rel} changed since install (run `of-rs bench install`)");
+        }
     }
 
     // 2. Declared & locked config files
@@ -245,7 +326,18 @@ pub fn verify_entry_settings_and_configs(
             .and_then(|v| v.as_str());
         let chave = if cp.exists() { Some(file_digest(&cp)?) } else { None };
         if chave.as_deref() != cwant {
-            bail!("{rel} changed since install (run `of-rs bench install`)");
+            if let Some(warns) = hook_warnings.as_deref_mut() {
+                if is_security_critical_lock_path(&rel) {
+                    bail!("{rel} changed since install (run `of-rs bench install`)");
+                }
+                warns.push(serde_json::json!({
+                    "by": "hook_bus",
+                    "rule": "lock_drift",
+                    "reason": format!("{rel} changed since install (non-security; run `of-rs bench install`)"),
+                }));
+            } else {
+                bail!("{rel} changed since install (run `of-rs bench install`)");
+            }
         }
         if let Some(meta) = locked_cfgs.and_then(|m| m.get(&rel)) {
             let vals = meta
@@ -289,6 +381,30 @@ pub fn collect_verified_lib_sources(
     pkg: &str,
     prefix: &str,
 ) -> Result<BTreeMap<String, String>> {
+    collect_verified_lib_sources_impl(project, lock, pkg, prefix, None)
+}
+
+/// Hook-runtime variant of `collect_verified_lib_sources`: hard-denies on drift for security-critical
+/// Lua code (guard/hook-bus packages or `*/guard.lua`, or when `force_strict` is true) and emits
+/// non-blocking `lock_drift` warnings for non-security subscribed packages.
+pub fn collect_verified_lib_sources_for_hook(
+    project: &Path,
+    lock: &JsonValue,
+    pkg: &str,
+    prefix: &str,
+    force_strict: bool,
+    warnings: &mut Vec<JsonValue>,
+) -> Result<BTreeMap<String, String>> {
+    collect_verified_lib_sources_impl(project, lock, pkg, prefix, Some((force_strict, warnings)))
+}
+
+fn collect_verified_lib_sources_impl(
+    project: &Path,
+    lock: &JsonValue,
+    pkg: &str,
+    prefix: &str,
+    mut hook_mode: Option<(bool, &mut Vec<JsonValue>)>,
+) -> Result<BTreeMap<String, String>> {
     let pkg_dir = locked_package_dir(project, lock, pkg)?;
     let locked_files = lock
         .get(pkg)
@@ -308,6 +424,7 @@ pub fn collect_verified_lib_sources(
         prefix: &str,
         locked: &Map<String, JsonValue>,
         out: &mut BTreeMap<String, String>,
+        hook_mode: &mut Option<(bool, &mut Vec<JsonValue>)>,
     ) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -317,16 +434,44 @@ pub fn collect_verified_lib_sources(
                 bail!("{pkg}: symlink refused at {}", path.display());
             }
             if meta.is_dir() {
-                walk(pkg, pkg_dir, lib_dir, &path, prefix, locked, out)?;
+                walk(pkg, pkg_dir, lib_dir, &path, prefix, locked, out, hook_mode)?;
             } else if meta.is_file() && path.extension().and_then(|s| s.to_str()) == Some("lua") {
                 let rel_pkg = path.strip_prefix(pkg_dir)?.to_string_lossy().replace('\\', "/");
-                let want = locked
-                    .get(&rel_pkg)
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow!("{pkg}/{rel_pkg}: untracked file not in Benchfile.lock"))?;
-                let have = file_digest_with_mode(&path, true)?;
-                if have != want {
-                    bail!("{pkg}/{rel_pkg}: digest mismatch vs Benchfile.lock (tampered or drifted)");
+                let pkg_rel = format!("{pkg}/{rel_pkg}");
+                let want_opt = locked.get(&rel_pkg).and_then(|v| v.as_str());
+                match want_opt {
+                    None => {
+                        if let Some((force_strict, warns)) = hook_mode.as_mut() {
+                            if *force_strict || is_security_critical_lock_path(&pkg_rel) {
+                                bail!("{pkg_rel}: untracked file not in Benchfile.lock");
+                            }
+                            warns.push(serde_json::json!({
+                                "by": "hook_bus",
+                                "rule": "lock_drift",
+                                "reason": format!("{pkg_rel}: untracked file not in Benchfile.lock (non-security; run `of-rs bench install`)"),
+                            }));
+                            continue;
+                        } else {
+                            bail!("{pkg_rel}: untracked file not in Benchfile.lock");
+                        }
+                    }
+                    Some(want) => {
+                        let have = file_digest_with_mode(&path, true)?;
+                        if have != want {
+                            if let Some((force_strict, warns)) = hook_mode.as_mut() {
+                                if *force_strict || is_security_critical_lock_path(&pkg_rel) {
+                                    bail!("{pkg_rel}: digest mismatch vs Benchfile.lock (tampered or drifted)");
+                                }
+                                warns.push(serde_json::json!({
+                                    "by": "hook_bus",
+                                    "rule": "lock_drift",
+                                    "reason": format!("{pkg_rel}: digest mismatch vs Benchfile.lock (non-security; run `of-rs bench install`)"),
+                                }));
+                            } else {
+                                bail!("{pkg_rel}: digest mismatch vs Benchfile.lock (tampered or drifted)");
+                            }
+                        }
+                    }
                 }
                 let rel_lib = path.strip_prefix(lib_dir)?.to_string_lossy().replace('\\', "/");
                 let key = if prefix.is_empty() { rel_lib } else { format!("{prefix}/{rel_lib}") };
@@ -335,7 +480,7 @@ pub fn collect_verified_lib_sources(
         }
         Ok(())
     }
-    walk(pkg, &pkg_dir, &lib_dir, &lib_dir, prefix, locked_files, &mut out)?;
+    walk(pkg, &pkg_dir, &lib_dir, &lib_dir, prefix, locked_files, &mut out, &mut hook_mode)?;
     Ok(out)
 }
 
@@ -772,5 +917,46 @@ mod tests {
         assert_eq!(cfgs["cfg/a_secondary.lua"]["role"], "secondary");
         assert_eq!(cfgs["cfg/z_primary.lua"]["role"], "primary");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_critical_lock_path_classification() {
+        for p in [
+            "Benchfile",
+            "Benchfile.toml",
+            "Benchfile.lock",
+            "security/rules.lua",
+            "security/custom.lua",
+            "config/access.lua",
+            "packages/sec-pkg/lib/guard.lua",
+            "sec-pkg/lib/guard.lua",
+            "guard.lua",
+        ] {
+            assert!(is_security_critical_lock_path(p), "expected security-critical: {p}");
+        }
+        for p in [
+            "packages/sec-pkg/skills/rule_guide/SKILL.md",
+            "packages/demo/skills/ops/SKILL.md",
+            "packages/demo/lib/helper.lua",
+            "docs/guide.md",
+            "briefs/operator.md",
+            "config/pr_watch.lua",
+            "config/organization.lua",
+            "config/settings/demo.lua",
+            "state/rollouts.json",
+            "state/runtime.yaml",
+        ] {
+            assert!(!is_security_critical_lock_path(p), "expected non-security: {p}");
+        }
+        assert!(entry_is_security_package(&serde_json::json!({
+            "declared_configs": ["security/rules.lua"]
+        })));
+        assert!(entry_is_security_package(&serde_json::json!({
+            "files": { "lib/guard.lua": "sha256:abc" }
+        })));
+        assert!(!entry_is_security_package(&serde_json::json!({
+            "declared_configs": ["config/pr_watch.lua"],
+            "files": { "lib/notes.lua": "sha256:abc" }
+        })));
     }
 }
