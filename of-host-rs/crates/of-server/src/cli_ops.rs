@@ -1655,6 +1655,291 @@ pub async fn cmd_who(args: WhoArgs) -> Result<()> {
     Ok(())
 }
 
+pub struct WakeArgs {
+    pub in_dur: Option<String>,
+    pub at: Option<String>,
+    pub note: Option<String>,
+    pub list: bool,
+    pub all: bool,
+    pub cancel: Option<String>,
+    pub json: bool,
+    pub org: Option<String>,
+    pub position: Option<String>,
+}
+
+const MIN_WAKE_DELAY_S: i64 = 5;
+const MAX_WAKE_DELAY_S: i64 = 24 * 3600;
+
+/// Parse simple relative durations (`30s`, `5m`, `2h`, `1h30m`, plain seconds) into `[5s, 24h]`.
+pub fn parse_wake_duration(raw: &str) -> Result<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        bail!("duration must not be empty (expected e.g. 30s, 5m, 1h30m)");
+    }
+    let secs: i64 = if s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse::<i64>()
+            .map_err(|_| anyhow!("invalid duration {raw:?}: integer overflow"))?
+    } else {
+        let bytes = s.as_bytes();
+        let mut idx = 0usize;
+        let mut total: i64 = 0;
+        let mut prev_rank = 4u8;
+        while idx < bytes.len() {
+            let start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx == start || idx >= bytes.len() {
+                bail!("invalid duration {raw:?} (expected e.g. 30s, 5m, 1h30m)");
+            }
+            let num: i64 = s[start..idx]
+                .parse()
+                .map_err(|_| anyhow!("invalid duration {raw:?}: value overflow"))?;
+            let (mult, rank) = match bytes[idx] {
+                b'h' => (3600i64, 3u8),
+                b'm' => (60i64, 2u8),
+                b's' => (1i64, 1u8),
+                other => bail!(
+                    "invalid duration unit {:?} in {raw:?} (supported: h, m, s)",
+                    other as char
+                ),
+            };
+            if rank >= prev_rank {
+                bail!("invalid duration {raw:?}: units must appear once in h/m/s order");
+            }
+            prev_rank = rank;
+            idx += 1;
+            let part = num
+                .checked_mul(mult)
+                .ok_or_else(|| anyhow!("duration overflow in {raw:?}"))?;
+            total = total
+                .checked_add(part)
+                .ok_or_else(|| anyhow!("duration overflow in {raw:?}"))?;
+        }
+        total
+    };
+    if secs < MIN_WAKE_DELAY_S {
+        bail!("wake delay must be at least {MIN_WAKE_DELAY_S}s (got {secs}s)");
+    }
+    if secs > MAX_WAKE_DELAY_S {
+        bail!("wake delay must be at most 24h / {MAX_WAKE_DELAY_S}s (got {secs}s)");
+    }
+    Ok(secs)
+}
+
+/// Parse an RFC3339 wakeup timestamp relative to `now_epoch` into `(epoch_secs, utc_rfc3339)`.
+pub fn parse_wake_at(raw: &str, now_epoch: i64) -> Result<(i64, String)> {
+    let dt = chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map_err(|e| anyhow!("invalid RFC3339 timestamp {raw:?}: {e}"))?;
+    let utc = dt.with_timezone(&Utc);
+    let ts = utc.timestamp();
+    let delay = ts - now_epoch;
+    if delay < MIN_WAKE_DELAY_S {
+        bail!("wake --at must be at least {MIN_WAKE_DELAY_S}s in the future (got {raw:?})");
+    }
+    if delay > MAX_WAKE_DELAY_S {
+        bail!("wake --at must be at most 24h in the future (got {raw:?})");
+    }
+    Ok((ts, utc.to_rfc3339_opts(SecondsFormat::Secs, true)))
+}
+
+pub fn format_wake_remaining(rem_s: i64) -> String {
+    if rem_s <= 0 {
+        return "due".into();
+    }
+    let h = rem_s / 3600;
+    let m = (rem_s % 3600) / 60;
+    let s = rem_s % 60;
+    let mut out = String::new();
+    if h > 0 {
+        out.push_str(&format!("{h}h"));
+    }
+    if m > 0 {
+        out.push_str(&format!("{m}m"));
+    }
+    if s > 0 || out.is_empty() {
+        out.push_str(&format!("{s}s"));
+    }
+    out
+}
+
+pub async fn cmd_wake(args: WakeArgs) -> Result<()> {
+    let action_count = usize::from(args.in_dur.is_some())
+        + usize::from(args.at.is_some())
+        + usize::from(args.list)
+        + usize::from(args.cancel.is_some());
+    if action_count != 1 {
+        bail!("specify exactly one of --in <duration>, --at <RFC3339>, --list, or --cancel <id>");
+    }
+
+    let config_dir = default_config_dir();
+    let state_dir = default_state_dir();
+    let org = resolve_org(&config_dir, args.org.as_deref())?;
+    let pos = resolve_position(args.position.as_deref())?;
+    let machine_id = load_machine_id(&state_dir);
+    let server_url = resolve_server_url(&org, &config_dir)?;
+    let client = CoordHttpClient::new(server_url, config_dir, state_dir, machine_id);
+
+    if args.list {
+        if args.note.is_some() {
+            bail!("--note cannot be used with --list");
+        }
+        let mut path = format!(
+            "/v1/timers?org={}&position={}",
+            url_encode_q(&org.name),
+            url_encode_q(&pos)
+        );
+        if args.all {
+            path.push_str("&all=1");
+        }
+        let (st, resp) = client.authed("GET", &path, None, 15).await?;
+        if st != 200 {
+            bail!("wake list failed (HTTP {st}): {resp}");
+        }
+        if args.json {
+            outln(&serde_json::to_string_pretty(&resp)?);
+            return Ok(());
+        }
+        let timers = resp
+            .get("timers")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if timers.is_empty() {
+            let label = if args.all { "timer(s)" } else { "pending timer(s)" };
+            outln(&format!("0 {label} for {}:{}", org.name, pos));
+            return Ok(());
+        }
+        let now_s = Utc::now().timestamp();
+        for t in &timers {
+            let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+            let fire_at = t.get("fire_at").and_then(|v| v.as_str()).unwrap_or("?");
+            let fire_ep = t.get("fire_at_epoch").and_then(|v| v.as_i64()).unwrap_or(now_s);
+            let state = t.get("state").and_then(|v| v.as_str()).unwrap_or("pending");
+            let note = t.get("note").and_then(|v| v.as_str()).unwrap_or("");
+            let rem = format_wake_remaining(fire_ep - now_s);
+            if args.all || state != "pending" {
+                outln(&format!("{id}  [{state}]  {fire_at}  (in {rem})  {note}"));
+            } else {
+                outln(&format!("{id}  {fire_at}  (in {rem})  {note}"));
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(ref raw_cancel) = args.cancel {
+        if args.note.is_some() {
+            bail!("--note cannot be used with --cancel");
+        }
+        let q_id = raw_cancel.trim();
+        if q_id.is_empty() {
+            bail!("--cancel requires a timer id or prefix");
+        }
+        let list_path = format!(
+            "/v1/timers?org={}&position={}",
+            url_encode_q(&org.name),
+            url_encode_q(&pos)
+        );
+        let (lst, lresp) = client.authed("GET", &list_path, None, 15).await?;
+        if lst != 200 {
+            bail!("wake lookup failed (HTTP {lst}): {lresp}");
+        }
+        let timers = lresp
+            .get("timers")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let exact = timers
+            .iter()
+            .filter_map(|t| t.get("id").and_then(|v| v.as_str()))
+            .find(|id| *id == q_id)
+            .map(String::from);
+        let resolved_id = if let Some(eid) = exact {
+            eid
+        } else {
+            let matches: Vec<String> = timers
+                .iter()
+                .filter_map(|t| t.get("id").and_then(|v| v.as_str()))
+                .filter(|id| id.starts_with(q_id))
+                .map(String::from)
+                .collect();
+            if matches.len() > 1 {
+                bail!(
+                    "ambiguous timer id prefix {q_id:?}: matches {} pending timers ({})",
+                    matches.len(),
+                    matches.join(", ")
+                );
+            } else if matches.len() == 1 {
+                matches[0].clone()
+            } else {
+                q_id.to_string()
+            }
+        };
+        let del_path = format!(
+            "/v1/timers/{}?org={}&position={}",
+            url_encode_q(&resolved_id),
+            url_encode_q(&org.name),
+            url_encode_q(&pos)
+        );
+        let (dst, dresp) = client.authed("DELETE", &del_path, None, 15).await?;
+        if dst != 200 {
+            bail!("wake cancel failed (HTTP {dst}): {dresp}");
+        }
+        if args.json {
+            outln(&serde_json::to_string_pretty(&dresp)?);
+        } else {
+            outln(&format!("cancelled: {resolved_id}"));
+        }
+        return Ok(());
+    }
+
+    let raw_note = args
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("--note \"...\" is required when scheduling a wake timer"))?;
+    let (clean_note, _) = neutralize_mentions(raw_note);
+
+    let now_s = Utc::now().timestamp();
+    let (fire_at_epoch, fire_at) = if let Some(ref dur) = args.in_dur {
+        let delay = parse_wake_duration(dur)?;
+        let ep = now_s + delay;
+        let iso = chrono::DateTime::from_timestamp(ep, 0)
+            .ok_or_else(|| anyhow!("computed wake timestamp out of range"))?
+            .to_rfc3339_opts(SecondsFormat::Secs, true);
+        (ep, iso)
+    } else if let Some(ref at_raw) = args.at {
+        parse_wake_at(at_raw, now_s)?
+    } else {
+        unreachable!()
+    };
+
+    let body = json!({
+        "org": org.name,
+        "position": pos,
+        "fire_at_epoch": fire_at_epoch,
+        "fire_at": fire_at,
+        "note": clean_note,
+    });
+    let (st, resp) = client.authed("POST", "/v1/timers", Some(&body), 15).await?;
+    if st != 200 && st != 201 {
+        bail!("wake schedule failed (HTTP {st}): {resp}");
+    }
+    if args.json {
+        outln(&serde_json::to_string_pretty(&resp)?);
+    } else {
+        let tid = resp.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+        let f_at = resp.get("fire_at").and_then(|v| v.as_str()).unwrap_or(&fire_at);
+        let rem = format_wake_remaining(fire_at_epoch - now_s);
+        outln(&format!(
+            "scheduled: {tid} for {}:{} at {f_at} (in {rem}) — {clean_note}",
+            org.name, pos
+        ));
+    }
+    Ok(())
+}
+
 /// Native Rust zero-Python statusline renderer (reads optional JSON on stdin + OF_POSITION + queue count).
 pub fn cmd_statusline() -> Result<()> {
     let mut stdin_buf = String::new();
@@ -3023,5 +3308,71 @@ mod tests {
         assert!(check_send_from_spoof(true, Some("ops_keeper"), Some("acme"), "acme", Some("other_pos")).is_ok());
         // Unset OF_POSITION allowed
         assert!(check_send_from_spoof(false, None, None, "acme", Some("other_pos")).is_ok());
+    }
+
+    #[test]
+    fn wake_duration_and_at_parsing_validates_formats_and_bounds() {
+        assert_eq!(parse_wake_duration("5s").unwrap(), 5);
+        assert_eq!(parse_wake_duration("30s").unwrap(), 30);
+        assert_eq!(parse_wake_duration("5m").unwrap(), 300);
+        assert_eq!(parse_wake_duration("2h").unwrap(), 7200);
+        assert_eq!(parse_wake_duration("1h30m").unwrap(), 5400);
+        assert_eq!(parse_wake_duration("1h30m15s").unwrap(), 5415);
+        assert_eq!(parse_wake_duration("45").unwrap(), 45);
+        assert_eq!(parse_wake_duration("24h").unwrap(), 86400);
+        assert_eq!(parse_wake_duration("86400").unwrap(), 86400);
+
+        for bad in [
+            "",
+            "   ",
+            "0s",
+            "4s",
+            "4",
+            "-10s",
+            "+10s",
+            "24h1s",
+            "25h",
+            "86401",
+            "1h30",
+            "1m2h",
+            "5m5m",
+            "10d",
+            "abc",
+            "99999999999999999999s",
+        ] {
+            assert!(parse_wake_duration(bad).is_err(), "expected error for duration {bad:?}");
+        }
+
+        let now = 1_796_000_000i64;
+        let target_dt = chrono::DateTime::from_timestamp(now + 120, 0).unwrap();
+        let target_utc = target_dt.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let (ep, iso) = parse_wake_at(&target_utc, now).unwrap();
+        assert_eq!(ep, now + 120);
+        assert_eq!(iso, target_utc);
+
+        let offset = chrono::FixedOffset::east_opt(4 * 3600).unwrap();
+        let target_off = target_dt
+            .with_timezone(&offset)
+            .to_rfc3339_opts(SecondsFormat::Secs, false);
+        let (ep_off, iso_off) = parse_wake_at(&target_off, now).unwrap();
+        assert_eq!(ep_off, now + 120);
+        assert_eq!(iso_off, target_utc);
+
+        let too_soon = chrono::DateTime::from_timestamp(now + 2, 0)
+            .unwrap()
+            .to_rfc3339();
+        assert!(parse_wake_at(&too_soon, now).is_err());
+
+        let too_far = chrono::DateTime::from_timestamp(now + 86401, 0)
+            .unwrap()
+            .to_rfc3339();
+        assert!(parse_wake_at(&too_far, now).is_err());
+
+        assert!(parse_wake_at("not-a-timestamp", now).is_err());
+
+        assert_eq!(format_wake_remaining(0), "due");
+        assert_eq!(format_wake_remaining(45), "45s");
+        assert_eq!(format_wake_remaining(5400), "1h30m");
+        assert_eq!(format_wake_remaining(5415), "1h30m15s");
     }
 }

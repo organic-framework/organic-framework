@@ -268,7 +268,7 @@ enum Cmd {
         #[command(subcommand)]
         sub: ServicesCmd,
     },
-    /// Native Rust fast-path agent CLI verbs (`status`, `ask`, `asks`, `send`, `inbox`, `who`)
+    /// Native Rust fast-path agent CLI verbs (`status`, `ask`, `asks`, `send`, `inbox`, `who`, `wake`)
     Cli {
         #[command(subcommand)]
         sub: HotCliCmd,
@@ -426,6 +426,36 @@ enum HotCliCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Schedule, list, or cancel self-wakeup timers via the coordination server
+    Wake {
+        /// Relative delay before wakeup (e.g. 30s, 5m, 1h30m, or plain seconds; range 5s..24h)
+        #[arg(long = "in", conflicts_with_all = ["at", "list", "cancel"])]
+        in_dur: Option<String>,
+        /// Absolute RFC3339 timestamp for wakeup (range 5s..24h from now)
+        #[arg(long, conflicts_with_all = ["in_dur", "list", "cancel"])]
+        at: Option<String>,
+        /// Wakeup note delivered as `[wake <id>] <note>`
+        #[arg(long, conflicts_with_all = ["list", "cancel"])]
+        note: Option<String>,
+        /// List timers for this position (pending by default)
+        #[arg(long, conflicts_with_all = ["in_dur", "at", "cancel"])]
+        list: bool,
+        /// Include fired and cancelled timers when used with --list
+        #[arg(long, requires = "list")]
+        all: bool,
+        /// Cancel a pending timer by full id or unambiguous prefix
+        #[arg(long, conflicts_with_all = ["in_dur", "at", "list"])]
+        cancel: Option<String>,
+        /// Output JSON instead of human-readable text
+        #[arg(long)]
+        json: bool,
+        /// Target organization (defaults to OF_ORG or current directory org)
+        #[arg(long)]
+        org: Option<String>,
+        /// Target position (defaults to OF_POSITION)
+        #[arg(long, alias = "from")]
+        position: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -554,6 +584,14 @@ enum BenchCmd {
         function: String,
         #[arg(default_value = "[]")]
         args_json: String,
+    },
+    /// Invoke any locked package's declared `command "<verb>"` with verified locked configs
+    Run {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        verb: String,
+        #[arg(default_value = "{}")]
+        ctx_json: String,
     },
 }
 
@@ -968,6 +1006,36 @@ async fn main() -> Result<()> {
                 let out = run_pkg_fn(&project, &package, &module, &function, &args)?;
                 println!("{}", serde_json::to_string_pretty(&out)?);
             }
+            BenchCmd::Run { project, verb, ctx_json } => {
+                let lock = read_lock(&project)?;
+                let (pkg, target) = find_command(&lock, &verb)?;
+                let (module, function) = target
+                    .split_once(':')
+                    .ok_or_else(|| anyhow!("invalid command target {target:?}"))?;
+                of_lua_core::verify_entry_settings_and_configs(&project, &pkg, &lock[&pkg])?;
+                let mut ctx: Value = serde_json::from_str(&ctx_json)?;
+                let obj = ctx
+                    .as_object_mut()
+                    .ok_or_else(|| anyhow!("ctx_json must be a JSON object"))?;
+                if !obj.contains_key("configs") {
+                    obj.insert(
+                        "configs".into(),
+                        lock.pointer(&format!("/{pkg}/configs"))
+                            .cloned()
+                            .unwrap_or_else(|| json!({})),
+                    );
+                }
+                if !obj.contains_key("settings") {
+                    obj.insert(
+                        "settings".into(),
+                        lock.pointer(&format!("/{pkg}/settings/values"))
+                            .cloned()
+                            .unwrap_or_else(|| json!({})),
+                    );
+                }
+                let out = run_pkg_fn(&project, &pkg, module, function, &[ctx])?;
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            }
         },
         Cmd::Hook { args } => exec_sibling("of-hook", &args)?,
         Cmd::Server { args } => exec_sibling("of-server", &args)?,
@@ -1162,6 +1230,30 @@ async fn main() -> Result<()> {
             }
             HotCliCmd::Who { org, json } => {
                 of_server::cli_ops::cmd_who(of_server::cli_ops::WhoArgs { org, json }).await?
+            }
+            HotCliCmd::Wake {
+                in_dur,
+                at,
+                note,
+                list,
+                all,
+                cancel,
+                json,
+                org,
+                position,
+            } => {
+                of_server::cli_ops::cmd_wake(of_server::cli_ops::WakeArgs {
+                    in_dur,
+                    at,
+                    note,
+                    list,
+                    all,
+                    cancel,
+                    json,
+                    org,
+                    position,
+                })
+                .await?
             }
         },
         Cmd::Statusline => of_server::cli_ops::cmd_statusline()?,
@@ -2035,6 +2127,99 @@ mod tests {
                 assert!(json);
             }
             _ => panic!("expected DoorCmd::List"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_wake_flags_and_rejects_conflicts() {
+        let parsed_in = Cli::try_parse_from([
+            "of-rs",
+            "cli",
+            "wake",
+            "--in",
+            "1h30m",
+            "--note",
+            "check rollout",
+            "--org",
+            "acme",
+            "--position",
+            "ops_keeper",
+        ])
+        .unwrap();
+        match parsed_in.cmd {
+            Cmd::Cli {
+                sub:
+                    HotCliCmd::Wake {
+                        in_dur,
+                        at,
+                        note,
+                        list,
+                        all,
+                        cancel,
+                        json,
+                        org,
+                        position,
+                    },
+            } => {
+                assert_eq!(in_dur.as_deref(), Some("1h30m"));
+                assert_eq!(at, None);
+                assert_eq!(note.as_deref(), Some("check rollout"));
+                assert!(!list);
+                assert!(!all);
+                assert_eq!(cancel, None);
+                assert!(!json);
+                assert_eq!(org.as_deref(), Some("acme"));
+                assert_eq!(position.as_deref(), Some("ops_keeper"));
+            }
+            _ => panic!("expected HotCliCmd::Wake"),
+        }
+
+        let parsed_list =
+            Cli::try_parse_from(["of-rs", "cli", "wake", "--list", "--all", "--json"]).unwrap();
+        match parsed_list.cmd {
+            Cmd::Cli {
+                sub: HotCliCmd::Wake { list, all, json, .. },
+            } => {
+                assert!(list);
+                assert!(all);
+                assert!(json);
+            }
+            _ => panic!("expected HotCliCmd::Wake"),
+        }
+
+        let parsed_cancel =
+            Cli::try_parse_from(["of-rs", "cli", "wake", "--cancel", "01a203"]).unwrap();
+        match parsed_cancel.cmd {
+            Cmd::Cli {
+                sub: HotCliCmd::Wake { cancel, .. },
+            } => assert_eq!(cancel.as_deref(), Some("01a203")),
+            _ => panic!("expected HotCliCmd::Wake"),
+        }
+
+        assert!(Cli::try_parse_from(["of-rs", "cli", "wake", "--in", "5m", "--list"]).is_err());
+        assert!(Cli::try_parse_from(["of-rs", "cli", "wake", "--in", "5m", "--at", "2026-11-30T00:00:00Z"]).is_err());
+        assert!(Cli::try_parse_from(["of-rs", "cli", "wake", "--all"]).is_err());
+        assert!(Cli::try_parse_from(["of-rs", "cli", "wake", "--list", "--note", "bad"]).is_err());
+
+        let parsed_bench_run = Cli::try_parse_from([
+            "of-rs",
+            "bench",
+            "run",
+            "--project",
+            "/tmp/org",
+            "render-egress",
+            "{}",
+        ])
+        .unwrap();
+        match parsed_bench_run.cmd {
+            Cmd::Bench {
+                sub: BenchCmd::Run { project, verb, ctx_json },
+            } => {
+                assert_eq!(project, PathBuf::from("/tmp/org"));
+                assert_eq!(verb, "render-egress");
+                assert_eq!(ctx_json, "{}");
+            }
+            _ => panic!("expected BenchCmd::Run"),
         }
     }
 }

@@ -56,6 +56,9 @@ const QUEUED_LIMIT: i64 = 100;
 const UNSENT_ITEMS: i64 = 10;
 const CARD_FLOOR_MAX: i64 = 1_000_000;
 const COORD_RETENTION_S: f64 = 30.0 * 86400.0;
+const MAX_TIMERS_PER_POSITION: i64 = 20;
+const MAX_TIMER_DELAY_S: i64 = 24 * 3600;
+const MAX_TIMER_NOTE_BYTES: usize = 16 * 1024;
 
 const SHARED_COORD_EVENTS: &[&str] = &[
     "of.agent_question",
@@ -169,6 +172,20 @@ CREATE TABLE IF NOT EXISTS records (
   host_id TEXT, ts TEXT, body TEXT NOT NULL, added REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS records_org_type ON records (org, record_type, seq);
+CREATE TABLE IF NOT EXISTS timers (
+  id TEXT PRIMARY KEY,
+  org TEXT NOT NULL,
+  position TEXT NOT NULL,
+  fire_at_epoch INTEGER NOT NULL,
+  fire_at TEXT NOT NULL,
+  note TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  fired_at TEXT,
+  cancelled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS timers_due ON timers (state, fire_at_epoch);
+CREATE INDEX IF NOT EXISTS timers_owner ON timers (org, position, state);
 "#;
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -695,6 +712,8 @@ pub fn build_coord_router(state: Arc<CoordState>) -> Router {
         .route("/v1/messages/sent", post(handle_sent_header))
         .route("/v1/messages/:msg_id/take", post(handle_take_message))
         .route("/v1/messages/:msg_id/ack", post(handle_ack_message))
+        .route("/v1/timers", post(handle_post_timers).get(handle_get_timers))
+        .route("/v1/timers/:timer_id", delete(handle_delete_timer))
         .route("/v1/invites", post(handle_post_invites))
         .route("/v1/enroll", post(handle_post_enroll))
         .route("/v1/machines/:machine_id", delete(handle_delete_machine))
@@ -1954,6 +1973,7 @@ async fn handle_poll_messages(
             let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
                 return vec![];
             };
+            let _ = fire_due_timers_tx(&tx, now);
             let sql = "SELECT m.seq, m.msg_id, m.to_org, m.to_position, m.from_org, m.from_position, m.text, m.reply_to,
                               m.authority, m.authority_reason, m.grant_id, m.sender_machine, m.sender_person, m.created_at,
                               m.attempts, p.kind, m.priority, m.moved_from, m.moved_by
@@ -2081,9 +2101,11 @@ async fn handle_queued_messages(
     };
     let newest = q.newest == "1";
     let db = Arc::clone(&st.db);
-    let res = tokio::task::spawn_blocking(move || -> std::result::Result<Value, (StatusCode, Json<Value>)> {
-        let conn = db.lock().unwrap();
+    let msg_notify = Arc::clone(&st.msg_notify);
+    let res = tokio::task::spawn_blocking(move || -> std::result::Result<(Value, usize), (StatusCode, Json<Value>)> {
+        let mut conn = db.lock().unwrap();
         check_holder_session(&conn, &m.machine_id, &org, &pos, &q.session)?;
+        let fired = fire_due_timers(&mut conn).unwrap_or(0);
         let (total, urgent): (i64, i64) = conn
             .query_row(
                 "SELECT count(*), COALESCE(sum(priority = 'urgent'), 0)
@@ -2129,12 +2151,17 @@ async fn handle_queued_messages(
             .ok()
             .map(|it| it.filter_map(|x| x.ok()).collect())
             .unwrap_or_default();
-        Ok(json!({ "messages": msgs, "total": total, "urgent": urgent }))
+        Ok((json!({ "messages": msgs, "total": total, "urgent": urgent }), fired))
     })
     .await;
 
     match res {
-        Ok(Ok(v)) => (StatusCode::OK, Json(v)),
+        Ok(Ok((v, fired))) => {
+            if fired > 0 {
+                msg_notify.notify_waiters();
+            }
+            (StatusCode::OK, Json(v))
+        }
         Ok(Err(e)) => e,
         Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
     }
@@ -2407,6 +2434,476 @@ async fn handle_sent_header(
     })
     .await;
     (StatusCode::OK, Json(json!({ "msg_id": msg_id, "kept": true })))
+}
+
+fn fire_due_timers_tx(tx: &rusqlite::Transaction<'_>, now: f64) -> Result<usize> {
+    let now_i = now.floor() as i64;
+    let now_str = now_iso();
+    let due: Vec<(String, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, org, position, note
+             FROM timers
+             WHERE state = 'pending' AND fire_at_epoch <= ?1
+             ORDER BY fire_at_epoch ASC, created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![now_i], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        rows
+    };
+    let mut fired = 0usize;
+    for (id, org, position, note) in due {
+        let changed = tx.execute(
+            "UPDATE timers SET state = 'fired', fired_at = ?1 WHERE id = ?2 AND state = 'pending'",
+            params![now_str, id],
+        )?;
+        if changed == 1 {
+            let msg_id = Uuid::now_v7().to_string();
+            let text = format!("[wake {id}] {note}");
+            let body_sha = sha256_hex(format!("wake:{id}:{org}:{position}:{text}").as_bytes());
+            tx.execute(
+                "INSERT INTO messages (msg_id, body_sha, to_org, to_position, from_org, from_position, text,
+                   reply_to, grant_id, authority, authority_reason, sender_machine, sender_person, created_at,
+                   created, state, priority)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,NULL,'self','wake timer','wake-timer',NULL,?8,?9,'queued','normal')",
+                params![msg_id, body_sha, org, position, org, position, text, now_str, now],
+            )?;
+            fired += 1;
+        }
+    }
+    Ok(fired)
+}
+
+pub(crate) fn fire_due_timers(conn: &mut Connection) -> Result<usize> {
+    let now = now_epoch();
+    let now_i = now.floor() as i64;
+    let has_due: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM timers WHERE state = 'pending' AND fire_at_epoch <= ?1)",
+            params![now_i],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if !has_due {
+        return Ok(0);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let fired = fire_due_timers_tx(&tx, now)?;
+    tx.commit()?;
+    Ok(fired)
+}
+
+fn authorize_timer_scope(
+    m: &MachineRow,
+    served: Option<&HashSet<String>>,
+    org: &str,
+    position: &str,
+) -> std::result::Result<(), (StatusCode, Json<Value>)> {
+    if !valid_org_name(org) {
+        return Err(problem(StatusCode::BAD_REQUEST, "bad_request", "invalid organization name"));
+    }
+    if !valid_pos_name(position) {
+        return Err(problem(StatusCode::BAD_REQUEST, "bad_position", "invalid position name"));
+    }
+    if let Some(srv) = served {
+        if !srv.contains(org) {
+            return Err(problem(
+                StatusCode::NOT_FOUND,
+                "unknown_org",
+                format!("organization {org} is not served here"),
+            ));
+        }
+    }
+    let joined: HashSet<String> = m.orgs.iter().cloned().collect();
+    if !m.tenant && !joined.contains(org) {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("organization {org} not joined by this machine"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_timer_schedule(
+    body: &Value,
+    now_i: i64,
+) -> std::result::Result<(i64, String), (StatusCode, Json<Value>)> {
+    let epoch_opt = match body.get("fire_at_epoch") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_i64().ok_or_else(|| {
+            problem(StatusCode::BAD_REQUEST, "bad_request", "fire_at_epoch must be an integer")
+        })?),
+    };
+    let parsed_dt_opt = match body.get("fire_at") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                problem(StatusCode::BAD_REQUEST, "bad_request", "fire_at must be an RFC3339 string")
+            })?;
+            let dt = chrono::DateTime::parse_from_rfc3339(raw.trim()).map_err(|_| {
+                problem(StatusCode::BAD_REQUEST, "bad_request", "invalid RFC3339 fire_at timestamp")
+            })?;
+            Some(dt.with_timezone(&Utc))
+        }
+    };
+    let fire_at_epoch = match (epoch_opt, parsed_dt_opt) {
+        (Some(ep), Some(dt)) => {
+            if (ep - dt.timestamp()).abs() > 1 {
+                return Err(problem(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "fire_at and fire_at_epoch disagree",
+                ));
+            }
+            ep
+        }
+        (Some(ep), None) => ep,
+        (None, Some(dt)) => dt.timestamp(),
+        (None, None) => {
+            return Err(problem(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "fire_at_epoch or fire_at is required",
+            ));
+        }
+    };
+    if fire_at_epoch <= now_i {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "fire_at must be in the future",
+        ));
+    }
+    if fire_at_epoch > now_i + MAX_TIMER_DELAY_S {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "fire_at exceeds 24h maximum horizon",
+        ));
+    }
+    let fire_at_iso = chrono::DateTime::from_timestamp(fire_at_epoch, 0)
+        .ok_or_else(|| problem(StatusCode::BAD_REQUEST, "bad_request", "fire_at out of range"))?
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    Ok((fire_at_epoch, fire_at_iso))
+}
+
+async fn handle_post_timers(
+    State(st): State<Arc<CoordState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let Some(m) = auth_machine(&st.db, &headers) else {
+        return problem(StatusCode::UNAUTHORIZED, "unauthorized", "missing or expired token");
+    };
+    let org = body.get("org").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let position = body.get("position").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if let Err(e) = authorize_timer_scope(&m, st.served.as_ref(), &org, &position) {
+        return e;
+    }
+    let Some(raw_note) = body.get("note").and_then(|v| v.as_str()) else {
+        return problem(StatusCode::BAD_REQUEST, "bad_request", "note is required");
+    };
+    let note = raw_note.trim().to_string();
+    if note.is_empty() {
+        return problem(StatusCode::BAD_REQUEST, "bad_request", "note must not be empty");
+    }
+    if note.len() > MAX_TIMER_NOTE_BYTES {
+        return problem(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "note exceeds 16 KiB limit");
+    }
+    let now = now_epoch();
+    let now_i = now.floor() as i64;
+    let (fire_at_epoch, fire_at_iso) = match parse_timer_schedule(&body, now_i) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+
+    let db = Arc::clone(&st.db);
+    let msg_notify = Arc::clone(&st.msg_notify);
+    let res = tokio::task::spawn_blocking(
+        move || -> std::result::Result<(Value, bool), (StatusCode, Json<Value>, bool)> {
+            let mut conn = db.lock().unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "type": "internal", "status": 500, "title": e.to_string() })), false))?;
+            let fired = fire_due_timers_tx(&tx, now).unwrap_or(0);
+            let pending: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM timers WHERE org = ?1 AND position = ?2 AND state = 'pending'",
+                    params![org, position],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if pending >= MAX_TIMERS_PER_POSITION {
+                let _ = tx.commit();
+                let err = problem_extra(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "timer_cap_exceeded",
+                    format!("position {org}:{position} reached max {MAX_TIMERS_PER_POSITION} pending timers"),
+                    json!({ "limit": MAX_TIMERS_PER_POSITION, "pending": pending }),
+                );
+                return Err((err.0, err.1, fired > 0));
+            }
+            let id = Uuid::now_v7().to_string();
+            let created_at = now_iso();
+            tx.execute(
+                "INSERT INTO timers (id, org, position, fire_at_epoch, fire_at, note, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)",
+                params![id, org, position, fire_at_epoch, fire_at_iso, note, created_at],
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "type": "internal", "status": 500, "title": e.to_string() })), fired > 0))?;
+            tx.commit()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "type": "internal", "status": 500, "title": e.to_string() })), fired > 0))?;
+            Ok((
+                json!({
+                    "id": id,
+                    "org": org,
+                    "position": position,
+                    "fire_at_epoch": fire_at_epoch,
+                    "fire_at": fire_at_iso,
+                    "note": note,
+                    "state": "pending",
+                    "created_at": created_at,
+                }),
+                fired > 0,
+            ))
+        },
+    )
+    .await;
+
+    match res {
+        Ok(Ok((val, woke))) => {
+            if woke {
+                msg_notify.notify_waiters();
+            }
+            (StatusCode::CREATED, Json(val))
+        }
+        Ok(Err((code, val, woke))) => {
+            if woke {
+                msg_notify.notify_waiters();
+            }
+            (code, val)
+        }
+        Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct TimersQuery {
+    #[serde(default)]
+    org: String,
+    #[serde(default)]
+    position: String,
+    #[serde(default)]
+    all: String,
+}
+
+async fn handle_get_timers(
+    State(st): State<Arc<CoordState>>,
+    headers: HeaderMap,
+    Query(q): Query<TimersQuery>,
+) -> (StatusCode, Json<Value>) {
+    let Some(m) = auth_machine(&st.db, &headers) else {
+        return problem(StatusCode::UNAUTHORIZED, "unauthorized", "missing or expired token");
+    };
+    let org = q.org.trim().to_string();
+    let position = q.position.trim().to_string();
+    if let Err(e) = authorize_timer_scope(&m, st.served.as_ref(), &org, &position) {
+        return e;
+    }
+    let include_all = matches!(q.all.trim(), "1" | "true" | "yes");
+    let db = Arc::clone(&st.db);
+    let msg_notify = Arc::clone(&st.msg_notify);
+    let res = tokio::task::spawn_blocking(move || -> std::result::Result<(Value, usize), (StatusCode, Json<Value>)> {
+        let mut conn = db.lock().unwrap();
+        let fired = fire_due_timers(&mut conn).unwrap_or(0);
+        let sql = if include_all {
+            "SELECT id, org, position, fire_at_epoch, fire_at, note, state, created_at, fired_at, cancelled_at
+             FROM timers WHERE org = ?1 AND position = ?2
+             ORDER BY fire_at_epoch DESC, created_at DESC LIMIT 100"
+        } else {
+            "SELECT id, org, position, fire_at_epoch, fire_at, note, state, created_at, fired_at, cancelled_at
+             FROM timers WHERE org = ?1 AND position = ?2 AND state = 'pending'
+             ORDER BY fire_at_epoch ASC, created_at ASC"
+        };
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+        let timers: Vec<Value> = stmt
+            .query_map(params![org, position], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "org": r.get::<_, String>(1)?,
+                    "position": r.get::<_, String>(2)?,
+                    "fire_at_epoch": r.get::<_, i64>(3)?,
+                    "fire_at": r.get::<_, String>(4)?,
+                    "note": r.get::<_, String>(5)?,
+                    "state": r.get::<_, String>(6)?,
+                    "created_at": r.get::<_, String>(7)?,
+                    "fired_at": r.get::<_, Option<String>>(8)?,
+                    "cancelled_at": r.get::<_, Option<String>>(9)?,
+                }))
+            })
+            .ok()
+            .map(|it| it.filter_map(|x| x.ok()).collect())
+            .unwrap_or_default();
+        Ok((json!({ "org": org, "position": position, "timers": timers }), fired))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((val, fired))) => {
+            if fired > 0 {
+                msg_notify.notify_waiters();
+            }
+            (StatusCode::OK, Json(val))
+        }
+        Ok(Err(e)) => e,
+        Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteTimerQuery {
+    #[serde(default)]
+    org: Option<String>,
+    #[serde(default)]
+    position: Option<String>,
+}
+
+async fn handle_delete_timer(
+    State(st): State<Arc<CoordState>>,
+    headers: HeaderMap,
+    AxumPath(timer_id): AxumPath<String>,
+    Query(q): Query<DeleteTimerQuery>,
+) -> (StatusCode, Json<Value>) {
+    let Some(m) = auth_machine(&st.db, &headers) else {
+        return problem(StatusCode::UNAUTHORIZED, "unauthorized", "missing or expired token");
+    };
+    let timer_id = timer_id.trim().to_string();
+    if timer_id.is_empty() {
+        return problem(StatusCode::BAD_REQUEST, "bad_request", "timer id is required");
+    }
+    let scope_org = q.org.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let scope_pos = q.position.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    if let Some(ref o) = scope_org {
+        if !valid_org_name(o) {
+            return problem(StatusCode::BAD_REQUEST, "bad_request", "invalid organization name");
+        }
+        if let Some(ref srv) = st.served {
+            if !srv.contains(o) {
+                return problem(StatusCode::NOT_FOUND, "unknown_org", format!("organization {o} is not served here"));
+            }
+        }
+        let joined: HashSet<String> = m.orgs.iter().cloned().collect();
+        if !m.tenant && !joined.contains(o) {
+            return problem(StatusCode::FORBIDDEN, "forbidden", format!("organization {o} not joined by this machine"));
+        }
+    }
+    if let Some(ref p) = scope_pos {
+        if !valid_pos_name(p) {
+            return problem(StatusCode::BAD_REQUEST, "bad_position", "invalid position name");
+        }
+    }
+
+    let served = st.served.clone();
+    let db = Arc::clone(&st.db);
+    let msg_notify = Arc::clone(&st.msg_notify);
+    let res = tokio::task::spawn_blocking(
+        move || -> std::result::Result<(Value, bool), (StatusCode, Json<Value>, bool)> {
+            let mut conn = db.lock().unwrap();
+            let now = now_epoch();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "type": "internal", "status": 500, "title": e.to_string() })), false))?;
+            let fired = fire_due_timers_tx(&tx, now).unwrap_or(0);
+            let row: Option<(String, String, String, String)> = tx
+                .query_row(
+                    "SELECT id, org, position, state FROM timers WHERE id = ?1",
+                    params![timer_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+            let Some((id, t_org, t_pos, state)) = row else {
+                let _ = tx.commit();
+                let err = problem(StatusCode::NOT_FOUND, "not_found", "unknown timer");
+                return Err((err.0, err.1, fired > 0));
+            };
+            if scope_org.as_deref().is_some_and(|o| o != t_org)
+                || scope_pos.as_deref().is_some_and(|p| p != t_pos)
+            {
+                let _ = tx.commit();
+                let err = problem(StatusCode::NOT_FOUND, "not_found", "unknown timer for that org/position");
+                return Err((err.0, err.1, fired > 0));
+            }
+            if let Err((code, val)) = authorize_timer_scope(&m, served.as_ref(), &t_org, &t_pos) {
+                let _ = tx.commit();
+                return Err((code, val, fired > 0));
+            }
+            if state == "cancelled" {
+                let _ = tx.commit();
+                return Ok((
+                    json!({ "id": id, "org": t_org, "position": t_pos, "state": "cancelled", "already": true }),
+                    fired > 0,
+                ));
+            }
+            if state != "pending" {
+                let _ = tx.commit();
+                let err = problem(
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    format!("timer has already {state}"),
+                );
+                return Err((err.0, err.1, fired > 0));
+            }
+            let cancelled_at = now_iso();
+            tx.execute(
+                "UPDATE timers SET state = 'cancelled', cancelled_at = ?1 WHERE id = ?2 AND state = 'pending'",
+                params![cancelled_at, id],
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "type": "internal", "status": 500, "title": e.to_string() })), fired > 0))?;
+            tx.commit()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "type": "internal", "status": 500, "title": e.to_string() })), fired > 0))?;
+            Ok((
+                json!({
+                    "id": id,
+                    "org": t_org,
+                    "position": t_pos,
+                    "state": "cancelled",
+                    "cancelled_at": cancelled_at,
+                    "already": false,
+                }),
+                fired > 0,
+            ))
+        },
+    )
+    .await;
+
+    match res {
+        Ok(Ok((val, woke))) => {
+            if woke {
+                msg_notify.notify_waiters();
+            }
+            (StatusCode::OK, Json(val))
+        }
+        Ok(Err((code, val, woke))) => {
+            if woke {
+                msg_notify.notify_waiters();
+            }
+            (code, val)
+        }
+        Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    }
 }
 
 async fn handle_post_invites(
@@ -2775,6 +3272,25 @@ pub async fn run_from_config(config_path: Option<PathBuf>) -> Result<()> {
     });
     let app = build_coord_router(Arc::clone(&state));
     let mut handles = Vec::new();
+
+    // Lightweight periodic tick to fire due self-wakeup timers and wake long-polling relays
+    let tick_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            let st_c = Arc::clone(&tick_state);
+            let fired = tokio::task::spawn_blocking(move || -> usize {
+                let mut conn = st_c.db.lock().unwrap();
+                fire_due_timers(&mut conn).unwrap_or(0)
+            })
+            .await
+            .unwrap_or(0);
+            if fired > 0 {
+                tick_state.msg_notify.notify_waiters();
+            }
+        }
+    });
 
     if let Some(ref sock_str) = cfg.socket {
         let sock_path = expand_home(sock_str);
@@ -3577,6 +4093,228 @@ mod tests {
             )
             .unwrap();
         assert_eq!(beta_global, 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn timers_schedule_list_due_fire_cancel_and_cap() {
+        let (st, tok, tmp) = test_state();
+        let app = build_coord_router(Arc::clone(&st));
+
+        // Register presence for acme:ops_keeper so poll can lease fired self-messages
+        let preq = Request::builder()
+            .method("PUT")
+            .uri("/v1/presence")
+            .header("authorization", format!("Bearer {tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "holders": [{ "org": "acme", "position": "ops_keeper", "session_id": "s-wake", "state": "idle", "kind": "agent" }] }).to_string(),
+            ))
+            .unwrap();
+        let (pcode, _) = read_json(app.clone().oneshot(preq).await.unwrap()).await;
+        assert_eq!(pcode, StatusCode::OK);
+
+        let future = (now_epoch().floor() as i64) + 120;
+
+        // 1. Reject invalid inputs: empty note, past timestamp, >24h horizon, unknown org
+        for (payload, exp_code) in [
+            (json!({ "org": "acme", "position": "ops_keeper", "fire_at_epoch": future, "note": "   " }), StatusCode::BAD_REQUEST),
+            (json!({ "org": "acme", "position": "ops_keeper", "fire_at_epoch": (now_epoch().floor() as i64) - 5, "note": "past" }), StatusCode::BAD_REQUEST),
+            (json!({ "org": "acme", "position": "ops_keeper", "fire_at_epoch": (now_epoch().floor() as i64) + 86401, "note": "too far" }), StatusCode::BAD_REQUEST),
+            (json!({ "org": "other", "position": "ops_keeper", "fire_at_epoch": future, "note": "unserved" }), StatusCode::NOT_FOUND),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/timers")
+                .header("authorization", format!("Bearer {tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let (code, _) = read_json(app.clone().oneshot(req).await.unwrap()).await;
+            assert_eq!(code, exp_code);
+        }
+
+        // 2. Schedule valid timer -> list returns it
+        let sreq = Request::builder()
+            .method("POST")
+            .uri("/v1/timers")
+            .header("authorization", format!("Bearer {tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "org": "acme",
+                    "position": "ops_keeper",
+                    "fire_at_epoch": future,
+                    "note": "check rollout status",
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (scode, sbody) = read_json(app.clone().oneshot(sreq).await.unwrap()).await;
+        assert_eq!(scode, StatusCode::CREATED);
+        assert_eq!(sbody["state"], "pending");
+        let timer_id = sbody["id"].as_str().unwrap().to_string();
+
+        let lreq = Request::builder()
+            .method("GET")
+            .uri("/v1/timers?org=acme&position=ops_keeper")
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let (lcode, lbody) = read_json(app.clone().oneshot(lreq).await.unwrap()).await;
+        assert_eq!(lcode, StatusCode::OK);
+        assert_eq!(lbody["timers"].as_array().unwrap().len(), 1);
+        assert_eq!(lbody["timers"][0]["id"], timer_id);
+
+        // 3. Fast-forward due epoch -> polling messages fires timer and enqueues self-message
+        {
+            let conn = st.db.lock().unwrap();
+            conn.execute(
+                "UPDATE timers SET fire_at_epoch = ?1 WHERE id = ?2",
+                params![(now_epoch().floor() as i64) - 1, timer_id],
+            )
+            .unwrap();
+        }
+        let poll_req = Request::builder()
+            .method("GET")
+            .uri("/v1/messages?wait=0")
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let (mcode, mbody) = read_json(app.clone().oneshot(poll_req).await.unwrap()).await;
+        assert_eq!(mcode, StatusCode::OK);
+        let msgs = mbody["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["to"], "acme:ops_keeper");
+        assert_eq!(msgs[0]["from"], "acme:ops_keeper");
+        assert_eq!(msgs[0]["text"], format!("[wake {timer_id}] check rollout status"));
+
+        // Pending list is now empty, --all shows fired, and cancelling fired timer returns 409
+        let lreq2 = Request::builder()
+            .method("GET")
+            .uri("/v1/timers?org=acme&position=ops_keeper")
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let (_, lbody2) = read_json(app.clone().oneshot(lreq2).await.unwrap()).await;
+        assert_eq!(lbody2["timers"].as_array().unwrap().len(), 0);
+
+        let lreq_all = Request::builder()
+            .method("GET")
+            .uri("/v1/timers?org=acme&position=ops_keeper&all=1")
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let (_, lbody_all) = read_json(app.clone().oneshot(lreq_all).await.unwrap()).await;
+        assert_eq!(lbody_all["timers"][0]["state"], "fired");
+
+        let del_fired = Request::builder()
+            .method("DELETE")
+            .uri(format!("/v1/timers/{timer_id}?org=acme&position=ops_keeper"))
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let (df_code, _) = read_json(app.clone().oneshot(del_fired).await.unwrap()).await;
+        assert_eq!(df_code, StatusCode::CONFLICT);
+
+        // 4. Schedule -> cancel prevents firing even once fire_at_epoch passes
+        let sreq2 = Request::builder()
+            .method("POST")
+            .uri("/v1/timers")
+            .header("authorization", format!("Bearer {tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "org": "acme", "position": "ops_keeper", "fire_at_epoch": future, "note": "cancelled wake" }).to_string(),
+            ))
+            .unwrap();
+        let (_, sbody2) = read_json(app.clone().oneshot(sreq2).await.unwrap()).await;
+        let cancel_id = sbody2["id"].as_str().unwrap().to_string();
+
+        let dreq = Request::builder()
+            .method("DELETE")
+            .uri(format!("/v1/timers/{cancel_id}?org=acme&position=ops_keeper"))
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let (dcode, dbody) = read_json(app.clone().oneshot(dreq).await.unwrap()).await;
+        assert_eq!(dcode, StatusCode::OK);
+        assert_eq!(dbody["state"], "cancelled");
+        assert_eq!(dbody["already"], false);
+
+        {
+            let conn = st.db.lock().unwrap();
+            conn.execute(
+                "UPDATE timers SET fire_at_epoch = ?1 WHERE id = ?2",
+                params![(now_epoch().floor() as i64) - 1, cancel_id],
+            )
+            .unwrap();
+        }
+        let poll_after_cancel = Request::builder()
+            .method("GET")
+            .uri("/v1/messages?wait=0")
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let (_, mbody_after) = read_json(app.clone().oneshot(poll_after_cancel).await.unwrap()).await;
+        assert_eq!(mbody_after["messages"].as_array().unwrap().len(), 1); // only the first leased message, not cancel_id
+
+        // 5. Enforce per-position cap (20 pending timers)
+        let mut cap_ids = Vec::new();
+        for idx in 0..MAX_TIMERS_PER_POSITION {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/timers")
+                .header("authorization", format!("Bearer {tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "org": "acme",
+                        "position": "cap_pos",
+                        "fire_at_epoch": future + idx + 1,
+                        "note": format!("timer-{idx}"),
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let (code, body) = read_json(app.clone().oneshot(req).await.unwrap()).await;
+            assert_eq!(code, StatusCode::CREATED);
+            cap_ids.push(body["id"].as_str().unwrap().to_string());
+        }
+        let over_req = Request::builder()
+            .method("POST")
+            .uri("/v1/timers")
+            .header("authorization", format!("Bearer {tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "org": "acme", "position": "cap_pos", "fire_at_epoch": future + 100, "note": "over-cap" }).to_string(),
+            ))
+            .unwrap();
+        let (over_code, over_body) = read_json(app.clone().oneshot(over_req).await.unwrap()).await;
+        assert_eq!(over_code, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(over_body["type"], "timer_cap_exceeded");
+
+        // Cancelling one frees a slot
+        let free_req = Request::builder()
+            .method("DELETE")
+            .uri(format!("/v1/timers/{}?org=acme&position=cap_pos", cap_ids[0]))
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let (fcode, _) = read_json(app.clone().oneshot(free_req).await.unwrap()).await;
+        assert_eq!(fcode, StatusCode::OK);
+
+        let retry_req = Request::builder()
+            .method("POST")
+            .uri("/v1/timers")
+            .header("authorization", format!("Bearer {tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "org": "acme", "position": "cap_pos", "fire_at_epoch": future + 101, "note": "after-cancel" }).to_string(),
+            ))
+            .unwrap();
+        let (rcode, _) = read_json(app.clone().oneshot(retry_req).await.unwrap()).await;
+        assert_eq!(rcode, StatusCode::CREATED);
 
         let _ = fs::remove_dir_all(&tmp);
     }

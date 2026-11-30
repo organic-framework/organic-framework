@@ -69,6 +69,7 @@ jobs:
       - name: Verify installer and v1->v2 migration helper
         run: |
           sh -n scripts/install-v2.sh
+          sh -n scripts/of-sync-managed-egress.sh
           python3 -m py_compile scripts/migrate-v1-data.py
           python3 - <<'PY'
           import json, sqlite3, subprocess, tempfile
@@ -183,3 +184,12 @@ jobs:
           OF_RS_BIN="$PWD/of-host-rs/target/release/of-rs" \
           PACKAGES_DIR="$PWD/packages" \
             bash packages/of-org-topology/tests/run.sh
+
+      - name: Run of-adapters managed egress Lua Bench test suite
+        env:
+          OF_AUTOMATION: "1"
+          SSH_AUTH_SOCK: ""
+        run: |
+          OF_RS_BIN="$PWD/of-host-rs/target/release/of-rs" \
+          PACKAGES_DIR="$PWD/packages" \
+            bash packages/of-adapters/tests/run.sh
