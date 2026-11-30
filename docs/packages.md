@@ -3,7 +3,7 @@
 Organic Framework v2 separates the **zero-opinion Rust host kernel** (`of-rs`, `of-hook`, `of-server`) from **pure-Lua Bench packages** sealed by SHA-256 in every organization's `Benchfile.lock`.
 
 - **11 Core packages** ship inside `organic-framework` (`packages/`) and are installed automatically by `of-rs init`.
-- **8 Official standalone packages** live in their own repositories under `github.com/organic-framework/` and are installed on demand with `of-rs bench add` (pinned by Git tag or 40-hex commit SHA, cached locally, and verified offline by `of-rs bench check`).
+- **10 Official standalone packages** live in their own repositories under `github.com/organic-framework/` and are installed on demand with `of-rs bench add` (pinned by Git tag or 40-hex commit SHA, cached locally, and verified offline by `of-rs bench check`).
 
 ---
 
@@ -51,6 +51,8 @@ of-rs bench add --project ~/acme/org organic-framework/of-alerts@v0.1.0
 | `of-onboarding` | `https://github.com/organic-framework/of-onboarding` | `v1.0.0` | Onboarding checklists and v1-to-v2 migration skills. |
 | `of-handover` | `https://github.com/organic-framework/of-handover` | `v1.0.0` | Position handover objects and scope event definitions. |
 | `of-schedule` | `https://github.com/organic-framework/of-schedule` | `v1.0.0` | Declarative scheduling primitives for recurring operational work. |
+| `of-pr-watch` | `https://github.com/organic-framework/of-pr-watch` | `v0.1.0` | Declarative zero-secret PR, CI check-run, and merge wakeup watcher (`config/pr_watch.lua` + ETag daemon). |
+| `of-evidence` | `https://github.com/organic-framework/of-evidence` | `v0.1.0` | Optional pure-Lua evidence provenance validation, assessment, and DSM projection backend for offline `of-org-topology` and `of-diagnose` audits (not an operational hot-path protocol). |
 
 ### Example `Benchfile` combining Core + Standalone Git packages
 
