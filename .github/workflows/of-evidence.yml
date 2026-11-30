@@ -1,0 +1,38 @@
+name: of-evidence
+
+on:
+  pull_request:
+    paths:
+      - packages/optional/of-evidence/**
+      - .github/workflows/of-evidence.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-and-coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Provision unit and coverage image (no source)
+        run: docker build --tag of-evidence-test:local - < packages/optional/of-evidence/tests/Dockerfile
+
+      - name: Run unit and coverage suites offline
+        run: |
+          set -eu
+          for suite in test coverage; do
+            docker run --rm --pull never --network none --read-only \
+              --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges \
+              --pids-limit 64 --memory 512m --cpus 1 \
+              --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m \
+              --env HOME=/tmp --env XDG_CONFIG_HOME=/tmp/of-evidence-config \
+              --env XDG_STATE_HOME=/tmp/of-evidence-state \
+              --workdir /src \
+              --mount "type=bind,src=$GITHUB_WORKSPACE/packages/optional/of-evidence,dst=/src,readonly" \
+              --entrypoint lua5.4 of-evidence-test:local "tests/$suite.lua"
+          done

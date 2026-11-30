@@ -25,6 +25,12 @@ Organic Framework v2 separates the **zero-opinion Rust host kernel** (`of-rs`, `
 
 ---
 
+## Optional bundled package: of-evidence
+
+[`of-evidence`](../packages/optional/of-evidence/README.md) is an optional pure-Lua package for bounded evidence validation, assessment, and topology projection. It is not part of Core. It lives under `packages/optional/`, which has no `Benchfile.spec`, so the immediate-child scan in `of-rs init` skips it. Package 0.1.0 has been verified with host v2.0.0-rc.2 and v2 branch commit `cf366e51dbdeea014295282a8027fadecd43abea` through isolated direct Bench calls. The `of-evidence/1` namespace identifies its envelope format, not the v1 runtime.
+
+Register it explicitly with `of-rs bench add --project <org> of-evidence --path <checkout>/packages/optional/of-evidence`. Direct calls use `of-rs bench call --project <org> of-evidence lib.schema validate '<JSON argument array>'` (or `lib.evidence assess`, `lib.topology project`). The package README gives a complete minimal envelope, runnable direct-call examples, and isolated container test commands. Lua consumers can import the library modules explicitly. Registration does not create an automatic diagnosis or topology bridge; consumers must preserve the documented trust boundaries and provenance.
+
 ## Official Standalone Packages (`github.com/organic-framework/of-*`)
 
 Install any standalone package into your organization repository with `of-rs bench add`:
