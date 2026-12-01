@@ -216,6 +216,20 @@ function M.project_and_group(events)
         local cur_pos = type(a.position) == "string" and trim(a.position) or ""
         local from_ok = (from_pos == "" or from_pos == cur_pos)
         if org_ok and from_ok then
+          if a.session_id and open_by_session[a.session_id] == a then
+            open_by_session[a.session_id] = nil
+          end
+          local next_sid = nil
+          if type(pl.session_id) == "string" and trim(pl.session_id) ~= "" then
+            next_sid = trim(pl.session_id)
+          elseif type(pl.session) == "string" and trim(pl.session) ~= "" then
+            next_sid = trim(pl.session)
+          end
+          a.session_id = next_sid
+          a.session = nil
+          if next_sid and a.state == "open" then
+            open_by_session[next_sid] = a
+          end
           a.reassigned_from = a.reassigned_from or a.position
           a.position = new_pos
           a.reassigned_at = r.ts

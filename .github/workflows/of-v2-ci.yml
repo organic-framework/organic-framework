@@ -69,6 +69,8 @@ jobs:
       - name: Verify installer and v1->v2 migration helper
         run: |
           sh -n scripts/install-v2.sh
+          sh -n scripts/test-install-v2.sh
+          sh scripts/test-install-v2.sh
           sh -n scripts/of-sync-managed-egress.sh
           python3 -m py_compile scripts/migrate-v1-data.py
           python3 - <<'PY'
@@ -211,3 +213,12 @@ jobs:
           OF_RS_BIN="$PWD/of-host-rs/target/release/of-rs" \
           PACKAGES_DIR="$PWD/packages" \
             bash packages/of-access/tests/run.sh
+
+      - name: Run of-views ask projector Lua Bench test suite
+        env:
+          OF_AUTOMATION: "1"
+          SSH_AUTH_SOCK: ""
+        run: |
+          OF_RS_BIN="$PWD/of-host-rs/target/release/of-rs" \
+          PACKAGES_DIR="$PWD/packages" \
+            bash packages/of-views/tests/run.sh
