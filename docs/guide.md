@@ -61,7 +61,7 @@ What an agent runs, not you: `of ask` (a card to its owner), `of status` (where 
 ## 5. Where it runs
 
 - **Profile 1, one machine** (the quickstart): the client, the hooks and of-server with SQLite on your machine.
-- **Profile 2, your own server on a VM:** several machines and people share one server. Tested in the lab; see [`server.md`](server.md) and [`server-several-machines.md`](server-several-machines.md).
+- **Profile 2, your own server on a VM:** several machines and people share one server. Tested in the lab; see [`server.md`](server.md) and [`server-several-machines.md`](server-several-machines.md). On a dedicated agent host with one OS contour per organization, reach each contour's herdr server from your laptop as a saved machine (`herdr machine add <ssh-host> --label <org> --remote-session default`, or `herdr --remote <ssh-host>` for a one-off attach; [`remote-access.md`](remote-access.md), [`contours.md`](contours.md)).
 - **Profiles 3 and 4**, a scalable deployment and Organic Framework Cloud, are designed, not built.
 
 ## 6. Read next
@@ -69,4 +69,6 @@ What an agent runs, not you: `of ask` (a card to its owner), `of status` (where 
 - Why OF exists and what it is for: [`mission.md`](mission.md), [`framework.md`](framework.md).
 - The registry, field by field: [`registry.md`](registry.md).
 - The conductor: [`conductor.md`](conductor.md). Onboarding: [`onboarding.md`](onboarding.md).
+- Zero-secret Doors (`of-access` + `of-supervisor`): [`doors.md`](doors.md).
+- Upgrading an existing v1 organization to OF v2: [`migrate-v1-to-v2.md`](migrate-v1-to-v2.md).
 - How to tell whether it helps: [`measure.md`](measure.md).
