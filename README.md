@@ -30,8 +30,8 @@ Organic Framework (OF) organizes people and AI agents as one organization. Every
 Prebuilt release tarballs (`linux-x86_64`, `linux-aarch64`, `darwin-aarch64`) with verified `SHA256SUMS`:
 
 ```sh
-# Install a specific release (for example v2.0.0-rc.1) or omit OF_VERSION for latest stable:
-OF_VERSION=v2.0.0-rc.1 curl -fsSL https://raw.githubusercontent.com/organic-framework/organic-framework/v2.0.0-rc.1/scripts/install-v2.sh | sh
+# Install a specific release (for example v2.0.0-rc.4) or omit OF_VERSION for latest stable:
+OF_VERSION=v2.0.0-rc.4 curl -fsSL https://raw.githubusercontent.com/organic-framework/organic-framework/v2.0.0-rc.4/scripts/install-v2.sh | sh
 ```
 
 This installs `of-rs`, `of-hook-rs`, `of-server-rs`, and the 11 Core Bench packages into `~/of-v2` and links the binaries into `~/.local/bin`.
