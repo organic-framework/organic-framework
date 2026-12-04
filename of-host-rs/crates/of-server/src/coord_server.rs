@@ -1747,6 +1747,18 @@ async fn handle_post_messages(
     let body_sha = sha256_hex(serde_json::to_string(&body).unwrap_or_default().as_bytes());
     let reply_to = body.get("reply_to").and_then(|v| v.as_str()).map(String::from);
     let grant_id = body.get("grant_id").and_then(|v| v.as_str()).map(String::from);
+    let req_authority = body
+        .get("authority")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let req_authority_reason = body
+        .get("authority_reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(160).collect::<String>());
     let served = st.served.clone();
     let cfg_c = st.cfg.clone();
     let db = Arc::clone(&st.db);
@@ -1885,6 +1897,12 @@ async fn handle_post_messages(
                 }
                 (auth, reason, conn)
             }
+        } else if m.tenant
+            && matches!(req_authority.as_deref(), Some("founder" | "owner" | "verified"))
+        {
+            let auth = req_authority.unwrap();
+            let reason = req_authority_reason.unwrap_or_else(|| "tenant-authenticated".to_string());
+            (auth, reason, conn)
         } else if grant_id.is_some() {
             ("unverified_claim".to_string(), "same-org grant not checked".to_string(), conn)
         } else {
@@ -4315,6 +4333,177 @@ mod tests {
             .unwrap();
         let (rcode, _) = read_json(app.clone().oneshot(retry_req).await.unwrap()).await;
         assert_eq!(rcode, StatusCode::CREATED);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn same_org_tenant_authority_allowlist_and_non_tenant_fail_closed() {
+        let (st, tenant_tok, tmp) = test_state();
+        let app = build_coord_router(Arc::clone(&st));
+
+        // Seed a non-tenant machine in acme
+        {
+            let conn = st.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO machines (machine_id, pubkey, orgs, raw_orgs, person, tenant, enrolled_at)
+                 VALUES ('m_non_tenant', 'pk-nt', '[\"acme\"]', '[]', 'bob', 0, ?1)",
+                params![now_iso()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tokens (token_sha, machine_id, expires) VALUES (?1, 'm_non_tenant', ?2)",
+                params![sha256_hex(b"nt-auth-tok"), now_epoch() + 3600.0],
+            )
+            .unwrap();
+        }
+
+        // 1. tenant=true + allowed authority ("founder", "owner", "verified")
+        let req_founder = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("authorization", format!("Bearer {tenant_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "msg_id": "m-auth-founder",
+                    "from": "acme:founder",
+                    "to": "acme:ops_keeper",
+                    "text": "approve rollout",
+                    "authority": "founder",
+                    "authority_reason": "authenticated studio /api/send",
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (c1, b1) = read_json(app.clone().oneshot(req_founder).await.unwrap()).await;
+        assert_eq!(c1, StatusCode::ACCEPTED);
+        assert_eq!(b1["authority"], "founder");
+        assert_eq!(b1["authority_reason"], "authenticated studio /api/send");
+        {
+            let conn = st.db.lock().unwrap();
+            let (db_auth, db_reason): (String, String) = conn
+                .query_row(
+                    "SELECT authority, authority_reason FROM messages WHERE msg_id = 'm-auth-founder'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(db_auth, "founder");
+            assert_eq!(db_reason, "authenticated studio /api/send");
+        }
+
+        let req_owner = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("authorization", format!("Bearer {tenant_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "msg_id": "m-auth-owner",
+                    "from": "acme:owner",
+                    "to": "acme:ops_keeper",
+                    "text": "owner directive",
+                    "authority": "owner",
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (c_own, b_own) = read_json(app.clone().oneshot(req_owner).await.unwrap()).await;
+        assert_eq!(c_own, StatusCode::ACCEPTED);
+        assert_eq!(b_own["authority"], "owner");
+        assert_eq!(b_own["authority_reason"], "tenant-authenticated");
+
+        let long_reason = "r".repeat(220);
+        let req_verified = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("authorization", format!("Bearer {tenant_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "msg_id": "m-auth-verified",
+                    "from": "acme:conductor",
+                    "to": "acme:ops_keeper",
+                    "text": "verified dispatch",
+                    "authority": "verified",
+                    "authority_reason": long_reason,
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (c_ver, b_ver) = read_json(app.clone().oneshot(req_verified).await.unwrap()).await;
+        assert_eq!(c_ver, StatusCode::ACCEPTED);
+        assert_eq!(b_ver["authority"], "verified");
+        assert_eq!(b_ver["authority_reason"].as_str().unwrap().chars().count(), 160);
+
+        // 2. tenant=true + disallowed authority MUST fail closed to ("none", "no grant")
+        for (idx, bad) in ["admin", "root", "grant", "system", "FOUNDER"].iter().enumerate() {
+            let req_bad = Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("authorization", format!("Bearer {tenant_tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "msg_id": format!("m-auth-disallowed-{idx}"),
+                        "from": "acme:conductor",
+                        "to": "acme:ops_keeper",
+                        "text": "disallowed authority",
+                        "authority": bad,
+                        "authority_reason": "should be ignored",
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let (cb, bb) = read_json(app.clone().oneshot(req_bad).await.unwrap()).await;
+            assert_eq!(cb, StatusCode::ACCEPTED);
+            assert_eq!(bb["authority"], "none", "disallowed authority {bad} must fail closed");
+            assert_eq!(bb["authority_reason"], "no grant");
+        }
+
+        // 3. tenant=false + authority="founder" MUST ALWAYS fail closed to ("none", "no grant")
+        let req_nt = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("authorization", "Bearer nt-auth-tok")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "msg_id": "m-auth-non-tenant",
+                    "from": "acme:bob",
+                    "to": "acme:ops_keeper",
+                    "text": "spoofed founder claim",
+                    "authority": "founder",
+                    "authority_reason": "spoofed",
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (cnt, bnt) = read_json(app.clone().oneshot(req_nt).await.unwrap()).await;
+        assert_eq!(cnt, StatusCode::ACCEPTED);
+        assert_eq!(bnt["authority"], "none");
+        assert_eq!(bnt["authority_reason"], "no grant");
+
+        // 4. Cross-org message from tenant=true with authority="founder" still requires grant/reply_to
+        let req_xorg = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("authorization", format!("Bearer {tenant_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "msg_id": "m-auth-xorg",
+                    "from": "beta:founder",
+                    "to": "acme:ops_keeper",
+                    "text": "cross org without grant",
+                    "authority": "founder",
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (cx, _) = read_json(app.clone().oneshot(req_xorg).await.unwrap()).await;
+        assert_eq!(cx, StatusCode::FORBIDDEN);
 
         let _ = fs::remove_dir_all(&tmp);
     }
