@@ -74,16 +74,28 @@ local function tokens(text)
   return set, count
 end
 
-local function jaccard(a_set, a_cnt, b_set, b_cnt)
-  if a_cnt == 0 or b_cnt == 0 then return 0.0 end
-  local inter = 0
-  for k in pairs(a_set) do
-    if b_set[k] then inter = inter + 1 end
+-- Exact integer equivalence of inter / (a_cnt + b_cnt - inter) >= 0.6:
+--   10 * inter >= 6 * (a_cnt + b_cnt - inter)  <=>  8 * inter >= 3 * (a_cnt + b_cnt)
+-- Uses O(1) size-ratio pruning, iterates the smaller token set, and exits early
+-- once the threshold is met or becomes mathematically unreachable.
+local function jaccard_ge_06(a_set, a_cnt, b_set, b_cnt)
+  if a_cnt == 0 or b_cnt == 0 then return false end
+  if a_cnt > b_cnt then
+    a_set, a_cnt, b_set, b_cnt = b_set, b_cnt, a_set, a_cnt
   end
-  if inter == 0 then return 0.0 end
-  local union = a_cnt + b_cnt - inter
-  if union <= 0 then return 0.0 end
-  return inter / union
+  local need = math.floor((3 * (a_cnt + b_cnt) + 7) / 8)
+  if a_cnt < need then return false end
+  local inter = 0
+  local rem = a_cnt
+  for k in pairs(a_set) do
+    rem = rem - 1
+    if b_set[k] then
+      inter = inter + 1
+      if inter >= need then return true end
+    end
+    if inter + rem < need then return false end
+  end
+  return false
 end
 
 local function older_version(answered_ver, ask)
@@ -115,19 +127,36 @@ end
 
 function M.project_and_group(events)
   events = type(events) == "table" and events or {}
-  -- Sort by (ts, event_id)
-  table.sort(events, function(a, b)
-    local ta, tb = tostring(a.ts or ""), tostring(b.ts or "")
-    if ta ~= tb then return ta < tb end
-    return tostring(a.event_id or "") < tostring(b.event_id or "")
-  end)
+  local n = #events
 
-  -- Apply prompt_origin corrections upfront
+  -- Single pre-pass: verify (ts, event_id) order (SQLite already delivers ORDER BY ts, event_id,
+  -- avoiding millions of Lua instructions in table.sort) and collect prompt_origin corrections.
+  local sorted = true
+  local prev_ts, prev_id = "", ""
   local fixed_origin = {}
-  for _, r in ipairs(events) do
-    if r.name == "of.prompt_origin" and type(r.payload) == "table" and r.payload.event_id then
-      fixed_origin[r.payload.event_id] = r.payload.origin
+  for i = 1, n do
+    local r = events[i]
+    local ts = r.ts or ""
+    local id = r.event_id or ""
+    if sorted and i > 1 then
+      if ts < prev_ts or (ts == prev_ts and id < prev_id) then
+        sorted = false
+      end
     end
+    prev_ts, prev_id = ts, id
+    if r.name == "of.prompt_origin" then
+      local pl = r.payload
+      if type(pl) == "table" and pl.event_id then
+        fixed_origin[pl.event_id] = pl.origin
+      end
+    end
+  end
+  if not sorted then
+    table.sort(events, function(a, b)
+      local ta, tb = tostring(a.ts or ""), tostring(b.ts or "")
+      if ta ~= tb then return ta < tb end
+      return tostring(a.event_id or "") < tostring(b.event_id or "")
+    end)
   end
 
   local asks = {}
@@ -148,14 +177,46 @@ function M.project_and_group(events)
     end
   end
 
-  for _, r in ipairs(events) do
+  for i = 1, n do
+    local r = events[i]
     local name = r.name
-    local pl = type(r.payload) == "table" and r.payload or {}
-    local sid = r.session_id
 
-    if name == "of.prompt_origin" then
+    -- High-volume fast paths first so non-task state_declared & non-permission turn_end skip immediately
+    if name == "of.state_declared" then
+      local pl = r.payload
+      if type(pl) == "table" and (pl.done_task or pl.reopen_task) then
+        local is_done = (type(pl.done_task) == "string" and pl.done_task ~= "")
+        local raw_tid = is_done and pl.done_task or pl.reopen_task
+        if type(raw_tid) == "string" and raw_tid ~= "" then
+          local tid = raw_tid
+          for _, a in ipairs(asks) do
+            local same_asker = (not a.position or not r.position or a.position == r.position)
+            if a.task and a.state == "open" and same_asker
+              and (a.event_id == tid or a.ref == tid or a.ref_plain == tid or (#tid >= 8 and a.event_id:sub(-#tid) == tid)) then
+              if is_done then
+                close_ask(a, "done", r.event_id, r.ts, name)
+              else
+                a.claimed_at = nil
+                a.claim = nil
+                a.reopened = tostring(pl.note or ""):sub(1, 300)
+                a.reopened_at = r.ts
+              end
+            end
+          end
+        end
+      end
+    elseif name == "of.turn_end" then
+      local sid = r.session_id
+      if sid and open_by_session[sid] and open_by_session[sid].kind == "permission" then
+        close_ask(open_by_session[sid], "answered", r.event_id, r.ts, name)
+      end
+    elseif name == "of.prompt_origin" then
       -- already applied
-    elseif name == "of.agent_question" or name == "of.permission_request" then
+    else
+      local pl = type(r.payload) == "table" and r.payload or {}
+      local sid = r.session_id
+
+      if name == "of.agent_question" or name == "of.permission_request" then
       if not (name == "of.agent_question" and pl.subagent == true) then
         local kind = ask_kind(r)
         local det = pl.detected_by
@@ -294,26 +355,6 @@ function M.project_and_group(events)
           close_ask(a, st, r.event_id, r.ts, name)
         end
       end
-    elseif name == "of.state_declared" and (pl.done_task or pl.reopen_task) then
-      local is_done = (type(pl.done_task) == "string" and pl.done_task ~= "")
-      local raw_tid = is_done and pl.done_task or pl.reopen_task
-      if type(raw_tid) == "string" and raw_tid ~= "" then
-        local tid = raw_tid
-        for _, a in ipairs(asks) do
-          local same_asker = (not a.position or not r.position or a.position == r.position)
-          if a.task and a.state == "open" and same_asker
-            and (a.event_id == tid or a.ref == tid or a.ref_plain == tid or (#tid >= 8 and a.event_id:sub(-#tid) == tid)) then
-            if is_done then
-              close_ask(a, "done", r.event_id, r.ts, name)
-            else
-              a.claimed_at = nil
-              a.claim = nil
-              a.reopened = tostring(pl.note or ""):sub(1, 300)
-              a.reopened_at = r.ts
-            end
-          end
-        end
-      end
     elseif name == "of.ask_withdrawn" then
       local aid = pl.ask_id or pl.event_id
       if aid and by_id[aid] then
@@ -338,10 +379,6 @@ function M.project_and_group(events)
           close_ask(a, "expired", r.event_id, r.ts, name)
         end
       end
-    elseif name == "of.turn_end" then
-      if sid and open_by_session[sid] and open_by_session[sid].kind == "permission" then
-        close_ask(open_by_session[sid], "answered", r.event_id, r.ts, name)
-      end
     elseif name == "of.human_prompt" then
       local origin = fixed_origin[r.event_id] or pl.origin
       if origin ~= "scheduled" and origin ~= "relay" and sid and open_by_session[sid] then
@@ -351,11 +388,12 @@ function M.project_and_group(events)
         end
       end
     end
+    end
   end
 
   suffix_refs(asks)
 
-  -- Group open founder asks
+  -- Group open founder asks (bucketed by org+kind so jaccard only compares compatible groups)
   local for_owner = {}
   for _, a in ipairs(asks) do
     if a.state == "open" and (a.to == "founder" or a.to == "" or a.to == nil) then
@@ -364,11 +402,19 @@ function M.project_and_group(events)
   end
 
   local groups = {}
+  local buckets = {}
   for _, a in ipairs(for_owner) do
     local tset, tcnt = tokens(a.text)
+    local bkey = tostring(a.org or "") .. "\0" .. tostring(a.kind or "")
+    local bucket = buckets[bkey]
+    if not bucket then
+      bucket = {}
+      buckets[bkey] = bucket
+    end
     local placed = false
-    for _, g in ipairs(groups) do
-      if g.org == a.org and g.kind == a.kind and jaccard(g._tset, g._tcnt, tset, tcnt) >= 0.6 then
+    for i = 1, #bucket do
+      local g = bucket[i]
+      if g.org == a.org and g.kind == a.kind and jaccard_ge_06(g._tset, g._tcnt, tset, tcnt) then
         g.ask_ids[#g.ask_ids + 1] = a.event_id
         local who = a.position or "unknown"
         local seen_who = false
@@ -379,7 +425,7 @@ function M.project_and_group(events)
       end
     end
     if not placed then
-      groups[#groups + 1] = {
+      local g = {
         since = a.ts,
         kind = a.kind,
         text = a.text,
@@ -390,6 +436,8 @@ function M.project_and_group(events)
         _tset = tset,
         _tcnt = tcnt,
       }
+      groups[#groups + 1] = g
+      bucket[#bucket + 1] = g
     end
   end
 
