@@ -76,27 +76,8 @@ end
 
 -- Exact integer equivalence of inter / (a_cnt + b_cnt - inter) >= 0.6:
 --   10 * inter >= 6 * (a_cnt + b_cnt - inter)  <=>  8 * inter >= 3 * (a_cnt + b_cnt)
--- Uses O(1) size-ratio pruning, iterates the smaller token set, and exits early
--- once the threshold is met or becomes mathematically unreachable.
-local function jaccard_ge_06(a_set, a_cnt, b_set, b_cnt)
-  if a_cnt == 0 or b_cnt == 0 then return false end
-  if a_cnt > b_cnt then
-    a_set, a_cnt, b_set, b_cnt = b_set, b_cnt, a_set, a_cnt
-  end
-  local need = math.floor((3 * (a_cnt + b_cnt) + 7) / 8)
-  if a_cnt < need then return false end
-  local inter = 0
-  local rem = a_cnt
-  for k in pairs(a_set) do
-    rem = rem - 1
-    if b_set[k] then
-      inter = inter + 1
-      if inter >= need then return true end
-    end
-    if inter + rem < need then return false end
-  end
-  return false
-end
+-- Used with an inverted token index per (org, kind) bucket so grouping runs in O(total_tokens)
+-- rather than O(G^2) pairwise comparisons.
 
 local function older_version(answered_ver, ask)
   if type(answered_ver) ~= "number" then return false end
@@ -157,6 +138,17 @@ function M.project_and_group(events)
       if ta ~= tb then return ta < tb end
       return tostring(a.event_id or "") < tostring(b.event_id or "")
     end)
+    -- Rebuild fixed_origin in chronological (ts, event_id) order when input was unsorted
+    fixed_origin = {}
+    for i = 1, n do
+      local r = events[i]
+      if r.name == "of.prompt_origin" then
+        local pl = r.payload
+        if type(pl) == "table" and pl.event_id then
+          fixed_origin[pl.event_id] = pl.origin
+        end
+      end
+    end
   end
 
   local asks = {}
@@ -393,7 +385,8 @@ function M.project_and_group(events)
 
   suffix_refs(asks)
 
-  -- Group open founder asks (bucketed by org+kind so jaccard only compares compatible groups)
+  -- Group open founder asks using a per-(org, kind) inverted token index so disjoint asks
+  -- never incur O(G^2) pairwise comparisons while preserving exact first-match order.
   local for_owner = {}
   for _, a in ipairs(asks) do
     if a.state == "open" and (a.to == "founder" or a.to == "" or a.to == nil) then
@@ -406,25 +399,42 @@ function M.project_and_group(events)
   for _, a in ipairs(for_owner) do
     local tset, tcnt = tokens(a.text)
     local bkey = tostring(a.org or "") .. "\0" .. tostring(a.kind or "")
-    local bucket = buckets[bkey]
-    if not bucket then
-      bucket = {}
-      buckets[bkey] = bucket
+    local b = buckets[bkey]
+    if not b then
+      b = { list = {}, inv = {} }
+      buckets[bkey] = b
     end
-    local placed = false
-    for i = 1, #bucket do
-      local g = bucket[i]
-      if g.org == a.org and g.kind == a.kind and jaccard_ge_06(g._tset, g._tcnt, tset, tcnt) then
-        g.ask_ids[#g.ask_ids + 1] = a.event_id
-        local who = a.position or "unknown"
-        local seen_who = false
-        for _, w in ipairs(g.who) do if w == who then seen_who = true end end
-        if not seen_who then g.who[#g.who + 1] = who end
-        placed = true
-        break
+    local best_idx = nil
+    if tcnt > 0 then
+      local hits = {}
+      local inv = b.inv
+      for w in pairs(tset) do
+        local postings = inv[w]
+        if postings then
+          for j = 1, #postings do
+            local idx = postings[j]
+            hits[idx] = (hits[idx] or 0) + 1
+          end
+        end
+      end
+      local list = b.list
+      for idx, inter in pairs(hits) do
+        if best_idx == nil or idx < best_idx then
+          local g = list[idx]
+          if g.org == a.org and g.kind == a.kind and 8 * inter >= 3 * (g._tcnt + tcnt) then
+            best_idx = idx
+          end
+        end
       end
     end
-    if not placed then
+    if best_idx ~= nil then
+      local g = b.list[best_idx]
+      g.ask_ids[#g.ask_ids + 1] = a.event_id
+      local who = a.position or "unknown"
+      local seen_who = false
+      for _, w in ipairs(g.who) do if w == who then seen_who = true end end
+      if not seen_who then g.who[#g.who + 1] = who end
+    else
       local g = {
         since = a.ts,
         kind = a.kind,
@@ -433,11 +443,23 @@ function M.project_and_group(events)
         who = { a.position or "unknown" },
         ask_ids = { a.event_id },
         first = { ref = a.ref, options = a.options, position = a.position, event_id = a.event_id },
-        _tset = tset,
         _tcnt = tcnt,
       }
       groups[#groups + 1] = g
-      bucket[#bucket + 1] = g
+      local list = b.list
+      local g_idx = #list + 1
+      list[g_idx] = g
+      if tcnt > 0 then
+        local inv = b.inv
+        for w in pairs(tset) do
+          local postings = inv[w]
+          if not postings then
+            inv[w] = { g_idx }
+          else
+            postings[#postings + 1] = g_idx
+          end
+        end
+      end
     end
   end
 
