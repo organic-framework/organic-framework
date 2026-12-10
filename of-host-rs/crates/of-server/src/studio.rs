@@ -584,6 +584,10 @@ pub struct StudioSendReq {
     pub fyi: bool,
     #[serde(default)]
     pub from: Option<String>,
+    #[serde(default)]
+    pub authority: Option<String>,
+    #[serde(default)]
+    pub authority_reason: Option<String>,
 }
 
 pub async fn api_asks_answer(
@@ -654,10 +658,27 @@ pub async fn api_send(
         .unwrap_or("founder")
         .to_string();
     let sd = state_dir_of(&st);
-    match crate::cli_ops::send_msg_via_coord(&st.org, &sd, &from, &to, &text, req.fyi).await {
-        Ok(msg_id) => (
+    match crate::cli_ops::send_msg_via_coord(
+        &st.org,
+        &sd,
+        &from,
+        &to,
+        &text,
+        req.fyi,
+        req.authority.as_deref(),
+        req.authority_reason.as_deref(),
+    )
+    .await
+    {
+        Ok(receipt) => (
             StatusCode::OK,
-            Json(json!({ "ok": true, "msg_id": msg_id, "to": to })),
+            Json(json!({
+                "ok": true,
+                "msg_id": receipt.msg_id,
+                "to": to,
+                "authority": receipt.authority,
+                "authority_reason": receipt.authority_reason,
+            })),
         ),
         Err(e) => (
             StatusCode::BAD_GATEWAY,

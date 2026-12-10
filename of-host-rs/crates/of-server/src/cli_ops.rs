@@ -2218,6 +2218,13 @@ pub async fn answer_card_via_coord(
     Ok(eid)
 }
 
+#[derive(Debug, Clone)]
+pub struct SendMsgReceipt {
+    pub msg_id: String,
+    pub authority: String,
+    pub authority_reason: String,
+}
+
 /// Programmatic message send helper used by Studio API (`/api/send`).
 pub async fn send_msg_via_coord(
     org_name: &str,
@@ -2226,7 +2233,9 @@ pub async fn send_msg_via_coord(
     target: &str,
     text: &str,
     fyi: bool,
-) -> Result<String> {
+    authority: Option<&str>,
+    authority_reason: Option<&str>,
+) -> Result<SendMsgReceipt> {
     if !valid_studio_pos(from_pos) {
         bail!("invalid sender position {from_pos:?}");
     }
@@ -2247,23 +2256,42 @@ pub async fn send_msg_via_coord(
     let client = CoordHttpClient::new(server_url, config_dir, state_dir.to_path_buf(), machine_id);
     let (clean_text, _) = neutralize_mentions(text);
     let msg_id = Uuid::now_v7().to_string();
-    let body = json!({
+    let mut body = json!({
         "msg_id": msg_id,
         "from": format!("{}:{}", org.name, from_pos),
         "to": format!("{}:{}", to_org, to_pos),
         "text": clean_text,
         "priority": if fyi { "fyi" } else { "normal" },
     });
+    if let Some(auth) = authority.map(str::trim).filter(|s| !s.is_empty()) {
+        body["authority"] = json!(auth);
+    }
+    if let Some(reason) = authority_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        let bounded: String = reason.chars().take(160).collect();
+        body["authority_reason"] = json!(bounded);
+    }
     let (st, resp) = client.authed("POST", "/v1/messages", Some(&body), 15).await?;
     if st != 200 && st != 202 {
         bail!("send failed (HTTP {st}): {resp}");
     }
-    Ok(resp
-        .get("msg_id")
-        .or_else(|| resp.get("id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or(&msg_id)
-        .to_string())
+    Ok(SendMsgReceipt {
+        msg_id: resp
+            .get("msg_id")
+            .or_else(|| resp.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(&msg_id)
+            .to_string(),
+        authority: resp
+            .get("authority")
+            .and_then(|v| v.as_str())
+            .unwrap_or("none")
+            .to_string(),
+        authority_reason: resp
+            .get("authority_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("no grant")
+            .to_string(),
+    })
 }
 
 #[derive(Debug, Clone)]
