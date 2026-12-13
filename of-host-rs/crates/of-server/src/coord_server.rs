@@ -1044,9 +1044,10 @@ async fn handle_post_batches(
                     }
                 }
             } else if matches!(rtype, "transcript_record" | "blob" | "hook_record" | "runtime_record") {
-                let is_raw_record = matches!(rtype, "transcript_record" | "blob");
                 let raw_consented = m.tenant || (!org.is_empty() && joined_raw.contains(org));
-                if is_raw_record && !raw_consented {
+                let is_shape_copy = rec.get("copy").and_then(|v| v.as_str()) == Some("shape")
+                    || data.get("shape").and_then(|v| v.as_bool()) == Some(true);
+                if rtype == "blob" && !raw_consented {
                     rejected.push(json!({
                         "index": idx,
                         "reason": format!(
@@ -1057,19 +1058,53 @@ async fn handle_post_batches(
                     continue;
                 }
                 let mut clean_data = data.clone();
-                if !raw_consented && clean_data.contains_key("raw") {
-                    clean_data.insert("raw".into(), Value::String(String::new()));
+                if !raw_consented || is_shape_copy {
+                    // Strip only raw message body/text content while preserving typed metadata
+                    // (timestamps, session/turn/position IDs, token counts, tool metadata, etc.).
+                    if clean_data.contains_key("raw") || rtype == "transcript_record" {
+                        clean_data.insert("raw".into(), Value::String(String::new()));
+                    }
+                    for raw_field in [
+                        "body",
+                        "content",
+                        "text",
+                        "message",
+                        "messages",
+                        "prompt",
+                        "response",
+                        "last_message",
+                        "raw_body",
+                    ] {
+                        clean_data.remove(raw_field);
+                    }
+                    if !raw_consented && matches!(rtype, "transcript_record" | "hook_record") {
+                        clean_data.insert("raw_withheld".into(), Value::Bool(true));
+                    }
+                    if is_shape_copy && clean_data.contains_key("source_path") {
+                        clean_data.insert("source_path".into(), Value::String(String::new()));
+                    }
                 }
-                let rec_id = clean_data
-                    .get("record_id")
-                    .or_else(|| clean_data.get("id"))
-                    .or_else(|| clean_data.get("event_id"))
-                    .or_else(|| clean_data.get("blob_id"))
-                    .or_else(|| clean_data.get("sha256"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let rec_id = if rtype == "transcript_record" {
+                    clean_data
+                        .get("record_uuid")
+                        .or_else(|| clean_data.get("record_id"))
+                        .or_else(|| clean_data.get("id"))
+                        .or_else(|| clean_data.get("sha256"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                } else {
+                    clean_data
+                        .get("record_id")
+                        .or_else(|| clean_data.get("id"))
+                        .or_else(|| clean_data.get("event_id"))
+                        .or_else(|| clean_data.get("blob_id"))
+                        .or_else(|| clean_data.get("sha256"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                };
                 let ts = clean_data
                     .get("ts")
+                    .or_else(|| clean_data.get("timestamp"))
                     .or_else(|| clean_data.get("received_at"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
@@ -1079,7 +1114,15 @@ async fn handle_post_batches(
                     .unwrap_or(&m.machine_id);
                 let body_str = serde_json::to_string(&clean_data).map_err(|e| e.to_string())?;
                 let mut h = Sha256::new();
-                h.update(format!("{rtype}\x1f{org}\x1f{rec_id}\x1f").as_bytes());
+                if rtype == "transcript_record" {
+                    let sess = clean_data
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    h.update(format!("{rtype}\x1f{org}\x1f{sess}\x1f{rec_id}\x1f").as_bytes());
+                } else {
+                    h.update(format!("{rtype}\x1f{org}\x1f{rec_id}\x1f").as_bytes());
+                }
                 if rec_id.is_empty() {
                     h.update(body_str.as_bytes());
                 }
@@ -3915,7 +3958,7 @@ mod tests {
         }
 
         // 6. Unconsented machine sending transcript_record, blob, and hook_record with raw:
-        //    transcript_record + blob MUST be rejected; hook_record MUST have raw stripped.
+        //    blob MUST be rejected; transcript_record + hook_record MUST persist typed metadata with raw stripped.
         let batch_denied = Request::builder()
             .method("POST")
             .uri("/v1/batches")
@@ -3926,7 +3969,7 @@ mod tests {
                     "batch_id": "b-raw-check-1",
                     "machine_id": "m_optout",
                     "records": [
-                        { "type": "transcript_record", "data": { "org_id": "acme", "record_id": "tr-1", "raw": "secret transcript" } },
+                        { "type": "transcript_record", "data": { "org_id": "acme", "record_id": "tr-1", "session_id": "ses-1", "raw": "secret transcript" } },
                         { "type": "blob", "data": { "org_id": "acme", "sha256": "deadbeef", "raw": "secret blob" } },
                         { "type": "hook_record", "data": { "org_id": "acme", "record_id": "hk-1", "raw": "strip-me" } }
                     ]
@@ -3936,18 +3979,29 @@ mod tests {
             .unwrap();
         let (bcode1, bbody1) = read_json(app.clone().oneshot(batch_denied).await.unwrap()).await;
         assert_eq!(bcode1, StatusCode::ACCEPTED);
-        assert_eq!(bbody1["accepted"], 1);
-        assert_eq!(bbody1["rejected"].as_array().unwrap().len(), 2);
+        assert_eq!(bbody1["accepted"], 2);
+        assert_eq!(bbody1["rejected"].as_array().unwrap().len(), 1);
         {
             let conn = st.db.lock().unwrap();
-            let raw_cnt: i64 = conn
+            let blob_cnt: i64 = conn
                 .query_row(
-                    "SELECT count(*) FROM records WHERE record_type IN ('transcript_record', 'blob')",
+                    "SELECT count(*) FROM records WHERE record_type = 'blob'",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(raw_cnt, 0);
+            assert_eq!(blob_cnt, 0);
+            let tr_body: String = conn
+                .query_row(
+                    "SELECT body FROM records WHERE record_type = 'transcript_record' AND record_id = 'tr-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let tr_val: Value = serde_json::from_str(&tr_body).unwrap();
+            assert_eq!(tr_val["raw"], "");
+            assert_eq!(tr_val["raw_withheld"], true);
+            assert_eq!(tr_val["session_id"], "ses-1");
             let hk_body: String = conn
                 .query_row(
                     "SELECT body FROM records WHERE record_type = 'hook_record' AND record_id = 'hk-1'",
@@ -3957,6 +4011,7 @@ mod tests {
                 .unwrap();
             let hk_val: Value = serde_json::from_str(&hk_body).unwrap();
             assert_eq!(hk_val["raw"], "");
+            assert_eq!(hk_val["raw_withheld"], true);
         }
 
         // 7. Raw-consented machine sending transcript_record and blob succeeds
@@ -3981,6 +4036,230 @@ mod tests {
         assert_eq!(bcode2, StatusCode::ACCEPTED);
         assert_eq!(bbody2["accepted"], 2);
         assert_eq!(bbody2["rejected"].as_array().unwrap().len(), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+
+    #[tokio::test]
+    async fn typed_only_transcript_metadata_preserved_and_storage_failure_blocks_committed_receipt() {
+        let (st, _tok, tmp) = test_state();
+        let app = build_coord_router(Arc::clone(&st));
+
+        // Provision a non-tenant machine enrolled in acme with typed-only consent (raw_orgs = []).
+        {
+            let conn = st.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO machines (machine_id, pubkey, orgs, raw_orgs, tenant, enrolled_at)
+                 VALUES ('m_typed_meta', 'ssh-ed25519 AAAA_TM', '[\"acme\"]', '[]', 0, '2026-11-30T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tokens (token_sha, machine_id, expires) VALUES (?1, 'm_typed_meta', ?2)",
+                params![sha256_hex(b"tok-typed-meta"), now_epoch() + 3600.0],
+            )
+            .unwrap();
+        }
+
+        // 1. Send v1-wire-format transcript records (already withheld, with raw body fields, and a reduced shape copy).
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/batches")
+            .header("authorization", "Bearer tok-typed-meta")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "batch_id": "b-typed-meta-1",
+                    "machine_id": "m_typed_meta",
+                    "records": [
+                        {
+                            "type": "transcript_record",
+                            "data": {
+                                "org_id": "acme",
+                                "session_id": "ses-meta-1",
+                                "record_uuid": "ru-1",
+                                "parent_uuid": "ru-0",
+                                "turn_id": "turn-1",
+                                "position": "acme_dev",
+                                "ts": "2026-12-01T10:00:00Z",
+                                "type": "assistant",
+                                "model": "model-v1",
+                                "tool_names": ["read_file", "edit_file"],
+                                "input_tokens": 1200,
+                                "output_tokens": 340,
+                                "cache_read_tokens": 500,
+                                "source_path": "/var/log/session.jsonl",
+                                "line_offset": 42,
+                                "sha256": "abc123",
+                                "raw": "",
+                                "raw_withheld": true
+                            }
+                        },
+                        {
+                            "type": "transcript_record",
+                            "data": {
+                                "org_id": "acme",
+                                "session_id": "ses-meta-1",
+                                "record_uuid": "ru-2",
+                                "turn_id": "turn-2",
+                                "position": "acme_dev",
+                                "timestamp": "2026-12-01T10:01:00Z",
+                                "model": "model-v1",
+                                "tool_names": ["run_command"],
+                                "input_tokens": 800,
+                                "output_tokens": 150,
+                                "raw": "CONFIDENTIAL PROMPT BODY",
+                                "content": "CONFIDENTIAL CONTENT",
+                                "text": "CONFIDENTIAL TEXT",
+                                "message": { "role": "user", "body": "SECRET" }
+                            }
+                        },
+                        {
+                            "type": "transcript_record",
+                            "copy": "shape",
+                            "data": {
+                                "org_id": "acme",
+                                "session_id": "ses-meta-2",
+                                "record_uuid": "ru-shape-1",
+                                "ts": "2026-12-01T10:02:00Z",
+                                "input_tokens": 200,
+                                "output_tokens": 50,
+                                "source_path": "/should/be/cleared.jsonl",
+                                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                                "raw": "LEAKY SHAPE RAW"
+                            }
+                        }
+                    ]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let (code, body) = read_json(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(code, StatusCode::ACCEPTED);
+        assert_eq!(body["state"], "committed");
+        assert_eq!(body["accepted"], 3);
+        assert_eq!(body["rejected"].as_array().unwrap().len(), 0);
+
+        {
+            let conn = st.db.lock().unwrap();
+            let (ts1, raw1): (String, String) = conn
+                .query_row(
+                    "SELECT ts, body FROM records WHERE record_type = 'transcript_record' AND record_id = 'ru-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(ts1, "2026-12-01T10:00:00Z");
+            let v1: Value = serde_json::from_str(&raw1).unwrap();
+            assert_eq!(v1["session_id"], "ses-meta-1");
+            assert_eq!(v1["turn_id"], "turn-1");
+            assert_eq!(v1["position"], "acme_dev");
+            assert_eq!(v1["input_tokens"], 1200);
+            assert_eq!(v1["output_tokens"], 340);
+            assert_eq!(v1["tool_names"], json!(["read_file", "edit_file"]));
+            assert_eq!(v1["raw"], "");
+            assert_eq!(v1["raw_withheld"], true);
+
+            let (ts2, raw2): (String, String) = conn
+                .query_row(
+                    "SELECT ts, body FROM records WHERE record_type = 'transcript_record' AND record_id = 'ru-2'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(ts2, "2026-12-01T10:01:00Z");
+            assert!(!raw2.contains("CONFIDENTIAL"), "raw body text leaked: {raw2}");
+            assert!(!raw2.contains("SECRET"), "raw message leaked: {raw2}");
+            let v2: Value = serde_json::from_str(&raw2).unwrap();
+            assert_eq!(v2["raw"], "");
+            assert_eq!(v2["raw_withheld"], true);
+            assert!(v2.get("content").is_none());
+            assert!(v2.get("text").is_none());
+            assert!(v2.get("message").is_none());
+            assert_eq!(v2["turn_id"], "turn-2");
+            assert_eq!(v2["position"], "acme_dev");
+            assert_eq!(v2["input_tokens"], 800);
+            assert_eq!(v2["output_tokens"], 150);
+
+            let raw3: String = conn
+                .query_row(
+                    "SELECT body FROM records WHERE record_type = 'transcript_record' AND record_id = 'ru-shape-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!raw3.contains("LEAKY SHAPE RAW"));
+            let v3: Value = serde_json::from_str(&raw3).unwrap();
+            assert_eq!(v3["raw"], "");
+            assert_eq!(v3["source_path"], "");
+            assert_eq!(v3["input_tokens"], 200);
+        }
+
+        // 2. Storage failure during record persistence MUST NOT emit a committed receipt or mark seen.
+        {
+            let conn = st.db.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_records_insert BEFORE INSERT ON records
+                 BEGIN SELECT RAISE(ABORT, 'simulated disk full'); END;",
+            )
+            .unwrap();
+        }
+        let fail_payload = json!({
+            "batch_id": "b-typed-meta-fail",
+            "machine_id": "m_typed_meta",
+            "records": [
+                {
+                    "type": "transcript_record",
+                    "data": {
+                        "org_id": "acme",
+                        "session_id": "ses-meta-3",
+                        "record_uuid": "ru-fail-1",
+                        "ts": "2026-12-01T10:03:00Z",
+                        "input_tokens": 42,
+                        "raw": "never persisted"
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let fail_req = Request::builder()
+            .method("POST")
+            .uri("/v1/batches")
+            .header("authorization", "Bearer tok-typed-meta")
+            .header("content-type", "application/json")
+            .body(Body::from(fail_payload.clone()))
+            .unwrap();
+        let (fcode, fbody) = read_json(app.clone().oneshot(fail_req).await.unwrap()).await;
+        assert_eq!(fcode, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_ne!(fbody.get("state").and_then(|v| v.as_str()), Some("committed"));
+        {
+            let conn = st.db.lock().unwrap();
+            let batch_cnt: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM batches WHERE batch_id = 'b-typed-meta-fail'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(batch_cnt, 0, "failed batch must not be recorded as committed");
+            conn.execute_batch("DROP TRIGGER fail_records_insert;").unwrap();
+        }
+
+        // Retrying the exact same batch_id after storage recovers MUST commit cleanly.
+        let retry_req = Request::builder()
+            .method("POST")
+            .uri("/v1/batches")
+            .header("authorization", "Bearer tok-typed-meta")
+            .header("content-type", "application/json")
+            .body(Body::from(fail_payload))
+            .unwrap();
+        let (rcode, rbody) = read_json(app.clone().oneshot(retry_req).await.unwrap()).await;
+        assert_eq!(rcode, StatusCode::ACCEPTED);
+        assert_eq!(rbody["state"], "committed");
+        assert_eq!(rbody["accepted"], 1);
+        assert_eq!(rbody["duplicates"], 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }
