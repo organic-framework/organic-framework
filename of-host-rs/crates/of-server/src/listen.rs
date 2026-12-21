@@ -12,7 +12,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
-use of_lua_core::{eval_call, read_regular_string, FILE_MAX};
+use of_lua_core::{eval_call, eval_call_with_limits, read_regular_string, FILE_MAX};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1335,9 +1335,14 @@ pub fn run_lua_view(conn: &Connection, state_dir: &Path, lv: &LuaViewSpec, top: 
             lv.trigger_events.clone()
         };
         let placeholders = vec!["?"; names.len()].join(",");
+        // `of.state_declared` fires on every agent status transition (tens of thousands of rows),
+        // but `card_view` (`asks.lua`) only consumes rows carrying `done_task` or `reopen_task`.
+        // Pre-filter in SQL + Rust so bulk status chatter never blows the Lua VM memory budget.
         let sql = format!(
             "SELECT event_id, ts, name, session_id, position, source, org, payload, host_id \
-             FROM event WHERE rowid <= ? AND name IN ({placeholders}) ORDER BY ts, event_id"
+             FROM event WHERE rowid <= ? AND name IN ({placeholders}) \
+             AND (name != 'of.state_declared' OR payload LIKE '%done_task%' OR payload LIKE '%reopen_task%') \
+             ORDER BY ts, event_id"
         );
         let mut events = Vec::new();
         {
@@ -1366,6 +1371,21 @@ pub fn run_lua_view(conn: &Connection, state_dir: &Path, lv: &LuaViewSpec, top: 
                     .as_deref()
                     .and_then(|s| serde_json::from_str(s).ok())
                     .unwrap_or_else(|| json!({}));
+                if name == "of.state_declared" {
+                    let has_task_transition = pl
+                        .get("done_task")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false)
+                        || pl
+                            .get("reopen_task")
+                            .and_then(|v| v.as_str())
+                            .map(|s| !s.is_empty())
+                            .unwrap_or(false);
+                    if !has_task_transition {
+                        continue;
+                    }
+                }
                 let mut ev = json!({
                     "event_id": eid,
                     "ts": ts,
@@ -1381,7 +1401,16 @@ pub fn run_lua_view(conn: &Connection, state_dir: &Path, lv: &LuaViewSpec, top: 
                 events.push(ev);
             }
         }
-        let out = eval_call(BTreeMap::new(), &src, &lv.function, &[Value::Array(events)])?;
+        const CARD_VIEW_MAX_INSTRUCTIONS: u64 = 20_000_000;
+        const CARD_VIEW_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+        let out = eval_call_with_limits(
+            BTreeMap::new(),
+            &src,
+            &lv.function,
+            &[Value::Array(events)],
+            CARD_VIEW_MAX_INSTRUCTIONS,
+            CARD_VIEW_MAX_MEMORY_BYTES,
+        )?;
         let asks = out
             .get("asks")
             .and_then(|v| v.as_array())
@@ -2075,6 +2104,115 @@ mod tests {
         assert!(!draining[0].exists(), "working spool file should be removed after durable quarantine");
         let qcontent = fs::read_to_string(&qpath).unwrap();
         assert!(qcontent.contains(bad_line));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn card_view_filters_bulk_state_declared_and_preserves_done_task() {
+        let dir = std::env::temp_dir().join(format!("of-listen-cardview-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let conn = open_store_safe(&dir.join("of.db")).unwrap();
+
+        let script = dir.join("asks_probe.lua");
+        fs::write(
+            &script,
+            r#"
+            return {
+              project_and_group = function(events)
+                local count = #events
+                local saw_done = false
+                for _, e in ipairs(events) do
+                  if e.name == "of.state_declared" and type(e.payload) == "table" and e.payload.done_task == "ask-1" then
+                    saw_done = true
+                  end
+                end
+                return {
+                  asks = {
+                    {
+                      event_id = "ask-1",
+                      ts = "2026-12-21T00:00:00Z",
+                      org = "acme",
+                      kind = "task",
+                      text = "seen=" .. tostring(count) .. " done=" .. tostring(saw_done),
+                      state = saw_done and "done" or "open",
+                      to = "founder",
+                    }
+                  },
+                  groups = {},
+                }
+              end
+            }
+            "#,
+        )
+        .unwrap();
+
+        insert_event_record(
+            &conn,
+            &json!({
+                "event_id": "ask-1",
+                "ts": "2026-12-21T00:00:00Z",
+                "org": "acme",
+                "name": "of.agent_question",
+                "position": "ops_keeper",
+                "payload": {"task": "do thing", "text": "do thing"}
+            }),
+        )
+        .unwrap();
+
+        // Insert 200 routine state_declared events (including one with substring "done_task" in note only)
+        for i in 0..200 {
+            insert_event_record(
+                &conn,
+                &json!({
+                    "event_id": format!("sd-{i}"),
+                    "ts": format!("2026-12-21T00:01:{:02}Z", i % 60),
+                    "org": "acme",
+                    "name": "of.state_declared",
+                    "position": "worker_a",
+                    "payload": {"state": "working", "note": if i == 0 { "mentioning done_task in note only" } else { "routine" }}
+                }),
+            )
+            .unwrap();
+        }
+
+        // Insert 1 real done_task state_declared event
+        insert_event_record(
+            &conn,
+            &json!({
+                "event_id": "sd-done-1",
+                "ts": "2026-12-21T00:05:00Z",
+                "org": "acme",
+                "name": "of.state_declared",
+                "position": "ops_keeper",
+                "payload": {"state": "idle", "done_task": "ask-1"}
+            }),
+        )
+        .unwrap();
+
+        let lv = LuaViewSpec {
+            name: "asks".into(),
+            version: "31".into(),
+            mode: "card_view".into(),
+            script: script.to_string_lossy().into_owned(),
+            function: "project_and_group".into(),
+            min_gap_s: 0.0,
+            interval_s: 0.0,
+            trigger_events: vec!["of.agent_question".into(), "of.state_declared".into()],
+            out_event: String::new(),
+        };
+        let top: i64 = conn.query_row("SELECT MAX(rowid) FROM event", [], |r| r.get(0)).unwrap();
+        assert!(run_lua_view(&conn, &dir, &lv, top).unwrap());
+
+        let (state, text): (String, String) = conn
+            .query_row(
+                "SELECT state, text FROM view_asks WHERE event_id = 'ask-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "done");
+        assert_eq!(text, "seen=2 done=true");
 
         let _ = fs::remove_dir_all(&dir);
     }

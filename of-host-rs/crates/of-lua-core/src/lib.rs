@@ -797,15 +797,18 @@ pub fn read_host_lua(path: &Path) -> Result<JsonValue> {
     Ok(r.get("returned").cloned().unwrap_or_else(|| JsonValue::Object(Default::default())))
 }
 
-/// Evaluate a Lua entrypoint returning a table of functions and invoke `fn_name` with JSON args.
-pub fn eval_call(
+/// Evaluate a Lua entrypoint returning a table of functions and invoke `fn_name` with JSON args
+/// using explicit instruction and memory limits.
+pub fn eval_call_with_limits(
     files: BTreeMap<String, String>,
     entry_src: &str,
     fn_name: &str,
     args: &[JsonValue],
+    max_instructions: u64,
+    max_memory: usize,
 ) -> Result<JsonValue> {
     reject_bytecode(entry_src, "_entry.lua")?;
-    let (lua, killed) = new_closed_vm(files, DEFAULT_MAX_INSTRUCTIONS, DEFAULT_MAX_MEMORY_BYTES)?;
+    let (lua, killed) = new_closed_vm(files, max_instructions, max_memory)?;
     let module: Table = lua
         .load(entry_src)
         .set_name("=_entry.lua")
@@ -823,6 +826,23 @@ pub fn eval_call(
     let mut json = lua_to_json_bounded(&result)?;
     normalize_empty_arrays(&mut json);
     Ok(json)
+}
+
+/// Evaluate a Lua entrypoint returning a table of functions and invoke `fn_name` with JSON args.
+pub fn eval_call(
+    files: BTreeMap<String, String>,
+    entry_src: &str,
+    fn_name: &str,
+    args: &[JsonValue],
+) -> Result<JsonValue> {
+    eval_call_with_limits(
+        files,
+        entry_src,
+        fn_name,
+        args,
+        DEFAULT_MAX_INSTRUCTIONS,
+        DEFAULT_MAX_MEMORY_BYTES,
+    )
 }
 
 #[cfg(test)]
