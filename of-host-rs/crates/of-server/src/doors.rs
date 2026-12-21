@@ -2821,16 +2821,51 @@ struct UpstreamHttpStream {
     stream: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
 }
 
-async fn open_upstream_http(
+#[derive(Clone, Copy, Debug)]
+struct McpTrustedIdentity<'a> {
+    position: &'a str,
+    profile: &'a str,
+}
+
+fn is_loopback_upstream_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn sanitize_upstream_header_value<'a>(name: &str, raw: &'a str, single_valued: bool) -> Result<&'a str> {
+    let val = raw.trim();
+    if val.is_empty() {
+        return Err(anyhow!("empty upstream header value for {name}"));
+    }
+    if val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(anyhow!("control character rejected in upstream header {name}"));
+    }
+    if single_valued && val.contains(',') {
+        return Err(anyhow!("ambiguous comma-delimited value rejected in upstream header {name}"));
+    }
+    Ok(val)
+}
+
+fn build_upstream_http_head(
     method: &str,
-    url: &str,
+    parsed: &ParsedUrl,
     bearer: Option<&str>,
     content_type: Option<&str>,
     accept: Option<&str>,
     mcp_session_id: Option<&str>,
-    body: &[u8],
-) -> Result<UpstreamHttpStream> {
-    let parsed = parse_http_url(url)?;
+    trusted_identity: Option<McpTrustedIdentity<'_>>,
+    body_len: usize,
+) -> Result<String> {
     let host_hdr = if (parsed.is_https && parsed.port == 443) || (!parsed.is_https && parsed.port == 80) {
         parsed.host.clone()
     } else {
@@ -2841,23 +2876,62 @@ async fn open_upstream_http(
         parsed.path_and_query
     );
     if let Some(tok) = bearer {
-        if !tok.is_empty() {
-            head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        if !tok.trim().is_empty() {
+            let safe_tok = sanitize_upstream_header_value("Authorization", tok, false)?;
+            head.push_str(&format!("Authorization: Bearer {safe_tok}\r\n"));
         }
     }
     if let Some(ct) = content_type {
-        head.push_str(&format!("Content-Type: {ct}\r\n"));
+        let safe_ct = sanitize_upstream_header_value("Content-Type", ct, false)?;
+        head.push_str(&format!("Content-Type: {safe_ct}\r\n"));
     }
     if let Some(acc) = accept {
-        head.push_str(&format!("Accept: {acc}\r\n"));
+        let safe_acc = sanitize_upstream_header_value("Accept", acc, false)?;
+        head.push_str(&format!("Accept: {safe_acc}\r\n"));
     }
     if let Some(sid) = mcp_session_id {
-        head.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
+        let safe_sid = sanitize_upstream_header_value("Mcp-Session-Id", sid, false)?;
+        head.push_str(&format!("Mcp-Session-Id: {safe_sid}\r\n"));
     }
-    if !body.is_empty() || method == "POST" {
-        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    // Inject single-valued trusted supervisor identity headers ONLY to loopback MCP door upstreams.
+    // Client-supplied X-OF-Position / X-OF-Profile headers are never forwarded because only the
+    // explicit allowlist above is emitted.
+    if let Some(id) = trusted_identity {
+        if is_loopback_upstream_host(&parsed.host) {
+            let safe_pos = sanitize_upstream_header_value("X-OF-Position", id.position, true)?;
+            let safe_prof = sanitize_upstream_header_value("X-OF-Profile", id.profile, true)?;
+            head.push_str(&format!("X-OF-Position: {safe_pos}\r\n"));
+            head.push_str(&format!("X-OF-Profile: {safe_prof}\r\n"));
+        }
+    }
+    if body_len > 0 || method == "POST" {
+        head.push_str(&format!("Content-Length: {body_len}\r\n"));
     }
     head.push_str("\r\n");
+    Ok(head)
+}
+
+async fn open_upstream_http(
+    method: &str,
+    url: &str,
+    bearer: Option<&str>,
+    content_type: Option<&str>,
+    accept: Option<&str>,
+    mcp_session_id: Option<&str>,
+    trusted_identity: Option<McpTrustedIdentity<'_>>,
+    body: &[u8],
+) -> Result<UpstreamHttpStream> {
+    let parsed = parse_http_url(url)?;
+    let head = build_upstream_http_head(
+        method,
+        &parsed,
+        bearer,
+        content_type,
+        accept,
+        mcp_session_id,
+        trusted_identity,
+        body.len(),
+    )?;
 
     let (mut boxed, buf, sep) = tokio::time::timeout(Duration::from_secs(30), async {
         let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
@@ -3082,7 +3156,7 @@ async fn send_upstream_http(
     mcp_session_id: Option<&str>,
     body: &[u8],
 ) -> Result<(u16, String, Option<String>, Vec<u8>)> {
-    let up = open_upstream_http(method, url, bearer, content_type, accept, mcp_session_id, body).await?;
+    let up = open_upstream_http(method, url, bearer, content_type, accept, mcp_session_id, None, body).await?;
     finish_buffered_http(up).await
 }
 
@@ -3310,6 +3384,11 @@ async fn handle_mcp_door_bound(
         }
     };
 
+    let trusted_identity = McpTrustedIdentity {
+        position: &bound.identity,
+        profile: &bound.profile,
+    };
+
     let mut upstream_res = open_upstream_http(
         method.as_str(),
         &state.upstream_url,
@@ -3317,6 +3396,7 @@ async fn handle_mcp_door_bound(
         req_ct,
         req_accept,
         req_sid,
+        Some(trusted_identity),
         &body,
     )
     .await;
@@ -3331,6 +3411,7 @@ async fn handle_mcp_door_bound(
                 req_ct,
                 req_accept,
                 req_sid,
+                Some(trusted_identity),
                 &body,
             )
             .await;
@@ -4174,5 +4255,188 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.0, 403);
+    }
+
+    #[test]
+    fn mcp_upstream_head_injects_trusted_identity_only_for_loopback_and_rejects_crlf() {
+        let id = McpTrustedIdentity {
+            position: "acme_worker",
+            profile: "worker-ops",
+        };
+        for url in [
+            "http://127.0.0.1:18373/mcp",
+            "http://localhost:18371/mcp",
+            "http://[::1]:18371/mcp",
+        ] {
+            let parsed = parse_http_url(url).unwrap();
+            let head = build_upstream_http_head(
+                "POST",
+                &parsed,
+                Some("upstream-secret"),
+                Some("application/json"),
+                Some("application/json"),
+                Some("sess-1"),
+                Some(id),
+                2,
+            )
+            .unwrap();
+            let pos_lines: Vec<&str> = head
+                .lines()
+                .filter(|l| l.to_ascii_lowercase().starts_with("x-of-position:"))
+                .collect();
+            let prof_lines: Vec<&str> = head
+                .lines()
+                .filter(|l| l.to_ascii_lowercase().starts_with("x-of-profile:"))
+                .collect();
+            assert_eq!(pos_lines, vec!["X-OF-Position: acme_worker"]);
+            assert_eq!(prof_lines, vec!["X-OF-Profile: worker-ops"]);
+        }
+
+        // Non-loopback external MCP upstream MUST NOT receive internal org position/profile headers
+        let ext = parse_http_url("https://mcp.example.com/v1").unwrap();
+        let ext_head = build_upstream_http_head(
+            "POST",
+            &ext,
+            Some("upstream-secret"),
+            Some("application/json"),
+            None,
+            None,
+            Some(id),
+            2,
+        )
+        .unwrap();
+        assert!(!ext_head.to_ascii_lowercase().contains("x-of-position"));
+        assert!(!ext_head.to_ascii_lowercase().contains("x-of-profile"));
+
+        // CRLF smuggling in forwarded headers or comma in identity/profile MUST fail closed
+        let local = parse_http_url("http://127.0.0.1:18373/mcp").unwrap();
+        assert!(build_upstream_http_head(
+            "POST",
+            &local,
+            Some("tok"),
+            Some("application/json"),
+            None,
+            Some("sid\r\nX-OF-Position: acme_admin"),
+            Some(id),
+            2,
+        )
+        .is_err());
+        let bad_id = McpTrustedIdentity {
+            position: "acme_worker, acme_admin",
+            profile: "worker-ops",
+        };
+        assert!(build_upstream_http_head(
+            "POST",
+            &local,
+            Some("tok"),
+            Some("application/json"),
+            None,
+            None,
+            Some(bad_id),
+            2,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn handle_mcp_door_bound_strips_spoofed_identity_and_injects_bound_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let raw = String::from_utf8_lossy(&buf).to_string();
+            let _ = tx.send(raw);
+            let resp_body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "of-mcp-id-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let stores = Arc::new(StoreDir::new(&tmp_dir).unwrap());
+        let bound = BoundMcpIdentity {
+            identity: "acme_worker".into(),
+            profile: "worker-ops".into(),
+            allow_tools: vec!["lease_status".into()],
+            deny_tools: vec![],
+        };
+        let state = Arc::new(McpDoorState {
+            name: "runner_lease".into(),
+            org: "test-org".into(),
+            stores,
+            upstream_url: format!("http://{}/mcp", addr),
+            oauth_path: None,
+            oauth: Mutex::new(None),
+            static_bearer: Some("real-upstream-secret".into()),
+            bindings: vec![],
+        });
+
+        // Client attempts to spoof BOTH single and duplicate X-OF-Position / X-OF-Profile headers
+        let mut req_headers = axum::http::HeaderMap::new();
+        req_headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        req_headers.append(
+            axum::http::header::HeaderName::from_static("x-of-position"),
+            axum::http::HeaderValue::from_static("acme_admin"),
+        );
+        req_headers.append(
+            axum::http::header::HeaderName::from_static("x-of-position"),
+            axum::http::HeaderValue::from_static("acme_auditor"),
+        );
+        req_headers.insert(
+            axum::http::header::HeaderName::from_static("x-of-profile"),
+            axum::http::HeaderValue::from_static("worker-admin"),
+        );
+
+        let body = axum::body::Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let resp = handle_mcp_door_bound(state, &bound, axum::http::Method::POST, req_headers, body).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+        let captured = rx.await.unwrap();
+        upstream_task.await.unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let head_only = captured.split("\r\n\r\n").next().unwrap_or("");
+        let pos_lines: Vec<&str> = head_only
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("x-of-position:"))
+            .collect();
+        let prof_lines: Vec<&str> = head_only
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("x-of-profile:"))
+            .collect();
+        assert_eq!(pos_lines, vec!["X-OF-Position: acme_worker"]);
+        assert_eq!(prof_lines, vec!["X-OF-Profile: worker-ops"]);
+        assert!(!head_only.contains("acme_admin"));
+        assert!(!head_only.contains("acme_auditor"));
+        assert!(!head_only.contains("worker-admin"));
+        assert!(head_only.contains("Authorization: Bearer real-upstream-secret"));
     }
 }
