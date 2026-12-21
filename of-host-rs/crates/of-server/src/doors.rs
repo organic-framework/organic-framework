@@ -2827,19 +2827,16 @@ struct McpTrustedIdentity<'a> {
     profile: &'a str,
 }
 
-fn is_loopback_upstream_host(host: &str) -> bool {
+fn loopback_upstream_ip_literal(host: &str) -> Option<std::net::IpAddr> {
     let trimmed = host.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    if unbracketed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
     unbracketed
         .parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
+        .ok()
+        .filter(|ip| ip.is_loopback())
 }
 
 fn sanitize_upstream_header_value<'a>(name: &str, raw: &'a str, single_valued: bool) -> Result<&'a str> {
@@ -2847,7 +2844,7 @@ fn sanitize_upstream_header_value<'a>(name: &str, raw: &'a str, single_valued: b
     if val.is_empty() {
         return Err(anyhow!("empty upstream header value for {name}"));
     }
-    if val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+    if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(anyhow!("control character rejected in upstream header {name}"));
     }
     if single_valued && val.contains(',') {
@@ -2865,7 +2862,7 @@ fn build_upstream_http_head(
     mcp_session_id: Option<&str>,
     trusted_identity: Option<McpTrustedIdentity<'_>>,
     body_len: usize,
-) -> Result<String> {
+) -> Result<(String, Option<std::net::IpAddr>)> {
     let host_hdr = if (parsed.is_https && parsed.port == 443) || (!parsed.is_https && parsed.port == 80) {
         parsed.host.clone()
     } else {
@@ -2893,22 +2890,25 @@ fn build_upstream_http_head(
         let safe_sid = sanitize_upstream_header_value("Mcp-Session-Id", sid, false)?;
         head.push_str(&format!("Mcp-Session-Id: {safe_sid}\r\n"));
     }
-    // Inject single-valued trusted supervisor identity headers ONLY to loopback MCP door upstreams.
+    // Inject single-valued trusted supervisor identity headers ONLY to literal loopback IP upstreams
+    // (127.0.0.0/8 or ::1), never trusting hostname strings like "localhost" that depend on DNS/hosts.
     // Client-supplied X-OF-Position / X-OF-Profile headers are never forwarded because only the
     // explicit allowlist above is emitted.
+    let mut vetted_loopback_ip = None;
     if let Some(id) = trusted_identity {
-        if is_loopback_upstream_host(&parsed.host) {
+        if let Some(ip) = loopback_upstream_ip_literal(&parsed.host) {
             let safe_pos = sanitize_upstream_header_value("X-OF-Position", id.position, true)?;
             let safe_prof = sanitize_upstream_header_value("X-OF-Profile", id.profile, true)?;
             head.push_str(&format!("X-OF-Position: {safe_pos}\r\n"));
             head.push_str(&format!("X-OF-Profile: {safe_prof}\r\n"));
+            vetted_loopback_ip = Some(ip);
         }
     }
     if body_len > 0 || method == "POST" {
         head.push_str(&format!("Content-Length: {body_len}\r\n"));
     }
     head.push_str("\r\n");
-    Ok(head)
+    Ok((head, vetted_loopback_ip))
 }
 
 async fn open_upstream_http(
@@ -2922,7 +2922,7 @@ async fn open_upstream_http(
     body: &[u8],
 ) -> Result<UpstreamHttpStream> {
     let parsed = parse_http_url(url)?;
-    let head = build_upstream_http_head(
+    let (head, vetted_loopback_ip) = build_upstream_http_head(
         method,
         &parsed,
         bearer,
@@ -2934,7 +2934,11 @@ async fn open_upstream_http(
     )?;
 
     let (mut boxed, buf, sep) = tokio::time::timeout(Duration::from_secs(30), async {
-        let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
+        let tcp = if let Some(ip) = vetted_loopback_ip {
+            TcpStream::connect(SocketAddr::new(ip, parsed.port)).await?
+        } else {
+            TcpStream::connect((parsed.host.as_str(), parsed.port)).await?
+        };
         let mut boxed: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if parsed.is_https {
             let tls = build_webpki_tls_connector();
             let sni = parse_server_name(&parsed.host)?;
@@ -4258,18 +4262,17 @@ mod tests {
     }
 
     #[test]
-    fn mcp_upstream_head_injects_trusted_identity_only_for_loopback_and_rejects_crlf() {
+    fn mcp_upstream_head_injects_trusted_identity_only_for_loopback_ip_literals_and_rejects_controls() {
         let id = McpTrustedIdentity {
             position: "acme_worker",
             profile: "worker-ops",
         };
         for url in [
             "http://127.0.0.1:18373/mcp",
-            "http://localhost:18371/mcp",
             "http://[::1]:18371/mcp",
         ] {
             let parsed = parse_http_url(url).unwrap();
-            let head = build_upstream_http_head(
+            let (head, vetted_ip) = build_upstream_http_head(
                 "POST",
                 &parsed,
                 Some("upstream-secret"),
@@ -4280,6 +4283,7 @@ mod tests {
                 2,
             )
             .unwrap();
+            assert!(vetted_ip.is_some_and(|ip| ip.is_loopback()));
             let pos_lines: Vec<&str> = head
                 .lines()
                 .filter(|l| l.to_ascii_lowercase().starts_with("x-of-position:"))
@@ -4292,50 +4296,69 @@ mod tests {
             assert_eq!(prof_lines, vec!["X-OF-Profile: worker-ops"]);
         }
 
-        // Non-loopback external MCP upstream MUST NOT receive internal org position/profile headers
-        let ext = parse_http_url("https://mcp.example.com/v1").unwrap();
-        let ext_head = build_upstream_http_head(
-            "POST",
-            &ext,
-            Some("upstream-secret"),
-            Some("application/json"),
-            None,
-            None,
-            Some(id),
-            2,
-        )
-        .unwrap();
-        assert!(!ext_head.to_ascii_lowercase().contains("x-of-position"));
-        assert!(!ext_head.to_ascii_lowercase().contains("x-of-profile"));
+        // Hostname "localhost" (DNS/hosts-dependent) and external hosts MUST NOT receive X-OF-* headers
+        for non_literal_url in [
+            "http://localhost:18371/mcp",
+            "https://mcp.example.com/v1",
+        ] {
+            let ext = parse_http_url(non_literal_url).unwrap();
+            let (ext_head, vetted_ip) = build_upstream_http_head(
+                "POST",
+                &ext,
+                Some("upstream-secret"),
+                Some("application/json"),
+                None,
+                None,
+                Some(id),
+                2,
+            )
+            .unwrap();
+            assert!(vetted_ip.is_none());
+            assert!(!ext_head.to_ascii_lowercase().contains("x-of-position"));
+            assert!(!ext_head.to_ascii_lowercase().contains("x-of-profile"));
+        }
 
-        // CRLF smuggling in forwarded headers or comma in identity/profile MUST fail closed
+        // CRLF, C0 controls (0x00..0x1f), DEL (0x7f), and comma in single-valued identity MUST fail closed
         let local = parse_http_url("http://127.0.0.1:18373/mcp").unwrap();
-        assert!(build_upstream_http_head(
-            "POST",
-            &local,
-            Some("tok"),
-            Some("application/json"),
-            None,
-            Some("sid\r\nX-OF-Position: acme_admin"),
-            Some(id),
-            2,
-        )
-        .is_err());
-        let bad_id = McpTrustedIdentity {
-            position: "acme_worker, acme_admin",
-            profile: "worker-ops",
-        };
-        assert!(build_upstream_http_head(
-            "POST",
-            &local,
-            Some("tok"),
-            Some("application/json"),
-            None,
-            None,
-            Some(bad_id),
-            2,
-        )
-        .is_err());
+        for bad_sid in [
+            "sid\r\nX-OF-Position: acme_admin",
+            "sid\x0bval",
+            "sid\x1bval",
+            "sid\x7fval",
+            "sid\tval",
+        ] {
+            assert!(
+                build_upstream_http_head(
+                    "POST",
+                    &local,
+                    Some("tok"),
+                    Some("application/json"),
+                    None,
+                    Some(bad_sid),
+                    Some(id),
+                    2,
+                )
+                .is_err(),
+                "expected error for control byte in {bad_sid:?}"
+            );
+        }
+        for bad_pos in ["acme_worker, acme_admin", "acme\x7fworker", "acme\x01worker"] {
+            let bad_id = McpTrustedIdentity {
+                position: bad_pos,
+                profile: "worker-ops",
+            };
+            assert!(build_upstream_http_head(
+                "POST",
+                &local,
+                Some("tok"),
+                Some("application/json"),
+                None,
+                None,
+                Some(bad_id),
+                2,
+            )
+            .is_err());
+        }
     }
 
     #[tokio::test]
