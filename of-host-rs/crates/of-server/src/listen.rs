@@ -2194,12 +2194,11 @@ mod tests {
             name: "asks".into(),
             version: "31".into(),
             mode: "card_view".into(),
-            script: script.to_string_lossy().into_owned(),
+            script: script.clone(),
             function: "project_and_group".into(),
-            min_gap_s: 0.0,
-            interval_s: 0.0,
+            min_gap_s: 0,
+            interval_s: None,
             trigger_events: vec!["of.agent_question".into(), "of.state_declared".into()],
-            out_event: String::new(),
         };
         let top: i64 = conn.query_row("SELECT MAX(rowid) FROM event", [], |r| r.get(0)).unwrap();
         assert!(run_lua_view(&conn, &dir, &lv, top).unwrap());
