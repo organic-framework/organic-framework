@@ -11,6 +11,10 @@ Every notable change to Organic Framework, newest first. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- `of inbox --from <position>` no longer opens the inbox of another position from an agent's session; it is refused like `of send --from`.
+
 ## [0.2.0] - 2026-11-20
 
 OF on herdr as a plugin, one screen and one panel for the questions from all your organizations, an organization run from the conductor's chat alone, read and review work handed to Codex subagents, and agents that keep working across accounts and machines.
