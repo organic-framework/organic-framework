@@ -2121,7 +2121,7 @@ async fn handle_queued_messages(
                     state, moved_from, moved_by
              FROM messages
              WHERE to_org = ?1 AND to_position = ?2 AND state IN ('queued','leased')
-             ORDER BY COALESCE(priority,'normal') = 'urgent' DESC, {order} LIMIT ?3"
+             ORDER BY COALESCE(priority,'normal') = 'urgent' DESC, COALESCE(priority,'normal') = 'fyi', {order} LIMIT ?3"
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
         let msgs: Vec<Value> = stmt
@@ -3438,6 +3438,39 @@ mod tests {
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn an_inbox_lists_alarms_first_and_fyi_last() {
+        let (st, tok, tmp) = test_state();
+        {
+            let conn = st.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO presence (machine_id, org, position, session_id, kind, updated) VALUES ('m1', 'acme', 'ops', 's1', 'agent', ?1)",
+                params![now_epoch()],
+            )
+            .unwrap();
+            let waiting = (0..QUEUED_LIMIT).map(|n| (format!("f{n}"), "fyi"));
+            for (id, priority) in waiting.chain([("n1".into(), "normal"), ("n2".into(), "normal"), ("a1".into(), "urgent")]) {
+                conn.execute(
+                    "INSERT INTO messages (msg_id, to_org, to_position, from_org, from_position, text, state, priority)
+                     VALUES (?1, 'acme', 'ops', 'acme', 'lead', 'x', 'queued', ?2)",
+                    params![id, priority],
+                )
+                .unwrap();
+            }
+        }
+        let req = Request::builder()
+            .uri("/v1/messages/queued?to=acme:ops&session=s1")
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let (code, body) = read_json(build_coord_router(Arc::clone(&st)).oneshot(req).await.unwrap()).await;
+        assert_eq!(code, StatusCode::OK);
+        let listed: Vec<&str> = body["messages"].as_array().unwrap().iter().map(|m| m["msg_id"].as_str().unwrap()).collect();
+        assert_eq!(listed[..4], ["a1", "n1", "n2", "f0"]);
+        assert_eq!(listed.len() as i64, QUEUED_LIMIT);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

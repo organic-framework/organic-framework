@@ -1218,6 +1218,7 @@ pub struct SendArgs {
     pub reply_to: Option<String>,
     pub fyi: bool,
     pub urgent: bool,
+    pub alarm: bool,
     pub org: Option<String>,
     pub allow_inactive: bool,
 }
@@ -1281,7 +1282,10 @@ pub async fn cmd_send(args: SendArgs) -> Result<()> {
         args.from.as_deref(),
     )?;
     let from_pos = resolve_position(args.from.as_deref())?;
-    let _ = args.urgent; // deprecated compatibility flag; ordinary sends use the same timing
+    let priority = send_priority(args.fyi, args.alarm, automation)?;
+    if args.urgent {
+        eprintln!("note: --urgent changes nothing: the message waits for a pause of the receiver, at most 5 minutes");
+    }
     let machine_id = load_machine_id(&state_dir);
     let server_url = resolve_server_url(&org, &config_dir)?;
     let client = CoordHttpClient::new(server_url, config_dir.clone(), state_dir, machine_id);
@@ -1298,7 +1302,7 @@ pub async fn cmd_send(args: SendArgs) -> Result<()> {
         "from": format!("{}:{}", org.name, from_pos),
         "to": format!("{}:{}", to_org, to_pos),
         "text": clean_text,
-        "priority": if args.fyi { "fyi" } else { "normal" },
+        "priority": priority,
     });
     if let Some(ref rt) = args.reply_to {
         body["reply_to"] = Value::String(rt.clone());
@@ -1318,6 +1322,28 @@ pub async fn cmd_send(args: SendArgs) -> Result<()> {
         .unwrap_or("none: no grant");
     outln(&format!("queued: {out_id} to {to_org}:{to_pos} (authority: {auth})"));
     Ok(())
+}
+
+/// `--alarm` goes into a working session at once, so only a service may use it (`OF_AUTOMATION=1`).
+fn send_priority(fyi: bool, alarm: bool, automation: bool) -> Result<&'static str> {
+    match (fyi, alarm) {
+        (true, true) => bail!("--fyi and --alarm exclude each other"),
+        (_, true) if !automation => {
+            bail!("--alarm is for the alerts of a service (OF_AUTOMATION=1): it interrupts a session that is working")
+        }
+        (_, true) => Ok("urgent"),
+        (true, _) => Ok("fyi"),
+        _ => Ok("normal"),
+    }
+}
+
+/// The first line of `of inbox`: a listing is cut at the server's limit, and it says so.
+fn inbox_headline(listed: usize, total: usize, pos: &str) -> String {
+    if total > listed {
+        format!("{listed} of {total} message(s) queued for {pos}; {} NOT LISTED (alarms come first, fyi last)", total - listed)
+    } else {
+        format!("{listed} message(s) queued for {pos}")
+    }
 }
 
 pub struct InboxArgs {
@@ -1410,7 +1436,8 @@ pub async fn cmd_inbox(args: InboxArgs) -> Result<()> {
         }
     }
 
-    outln(&format!("{} message(s) queued for {pos}", msgs.len()));
+    let total = resp.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    outln(&inbox_headline(msgs.len(), total, &pos));
     for m in &msgs {
         let id = m
             .get("msg_id")
@@ -2826,6 +2853,22 @@ mod tests {
         assert_eq!(resolve_ask_id(&conn, "acme", "ac-42").as_deref(), Some("ev-1"));
         assert_eq!(resolve_ask_id(&conn, "acme", "BT-10"), None);
         assert_eq!(resolve_ask_id(&conn, "acme", "AC-99"), None);
+    }
+
+    #[test]
+    fn a_cut_inbox_says_how_much_it_leaves_out() {
+        assert_eq!(inbox_headline(3, 3, "ops"), "3 message(s) queued for ops");
+        assert_eq!(inbox_headline(3, 0, "ops"), "3 message(s) queued for ops");
+        assert!(inbox_headline(100, 1157, "ops").starts_with("100 of 1157 message(s) queued for ops; 1057 NOT LISTED"));
+    }
+
+    #[test]
+    fn only_a_service_sends_an_alarm() {
+        assert_eq!(send_priority(false, true, true).unwrap(), "urgent");
+        assert!(send_priority(false, true, false).is_err());
+        assert!(send_priority(true, true, true).is_err());
+        assert_eq!(send_priority(true, false, false).unwrap(), "fyi");
+        assert_eq!(send_priority(false, false, true).unwrap(), "normal");
     }
 
     #[test]

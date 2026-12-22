@@ -400,8 +400,12 @@ enum HotCliCmd {
         reply_to: Option<String>,
         #[arg(long)]
         fyi: bool,
+        /// Accepted for older scripts; changes nothing and says so
         #[arg(long)]
         urgent: bool,
+        /// For the alerts of a service: goes into a working session at once
+        #[arg(long)]
+        alarm: bool,
         #[arg(long)]
         org: Option<String>,
         /// Allow queueing a message to a parked or closed position
@@ -1204,6 +1208,7 @@ async fn main() -> Result<()> {
                 reply_to,
                 fyi,
                 urgent,
+                alarm,
                 org,
                 allow_inactive,
             } => {
@@ -1214,6 +1219,7 @@ async fn main() -> Result<()> {
                     reply_to,
                     fyi,
                     urgent,
+                    alarm,
                     org,
                     allow_inactive,
                 })
