@@ -1981,7 +1981,7 @@ async fn handle_poll_messages(
                        WHERE p.machine_id = ?1 AND p.updated > ?2 AND m.state IN ('queued','leased')
                          AND (COALESCE(m.priority,'normal') != 'fyi' OR p.kind = 'human')
                          AND (m.lease_until IS NULL OR m.lease_until < ?3 OR m.leased_to = ?1)
-                       ORDER BY m.seq LIMIT 100";
+                       ORDER BY COALESCE(m.priority,'normal') = 'urgent' DESC, m.seq LIMIT 100";
             let rows: Vec<(i64, Value)> = tx
                 .prepare(sql)
                 .ok()
@@ -3441,7 +3441,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_inbox_lists_alarms_first_and_fyi_last() {
+    async fn alarms_come_first_in_the_inbox_and_in_the_relays_poll() {
         let (st, tok, tmp) = test_state();
         {
             let conn = st.db.lock().unwrap();
@@ -3470,6 +3470,18 @@ mod tests {
         let listed: Vec<&str> = body["messages"].as_array().unwrap().iter().map(|m| m["msg_id"].as_str().unwrap()).collect();
         assert_eq!(listed[..4], ["a1", "n1", "n2", "f0"]);
         assert_eq!(listed.len() as i64, QUEUED_LIMIT);
+
+        // The relay's poll: the alarm is in the batch although 102 older messages wait on this machine.
+        st.db.lock().unwrap().execute("UPDATE messages SET priority = 'normal' WHERE priority = 'fyi'", []).unwrap();
+        let req = Request::builder()
+            .uri("/v1/messages?wait=0")
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let (code, body) = read_json(build_coord_router(Arc::clone(&st)).oneshot(req).await.unwrap()).await;
+        assert_eq!(code, StatusCode::OK);
+        let handed_out: Vec<&str> = body["messages"].as_array().unwrap().iter().map(|m| m["msg_id"].as_str().unwrap()).collect();
+        assert_eq!(handed_out[..2], ["a1", "f0"]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
