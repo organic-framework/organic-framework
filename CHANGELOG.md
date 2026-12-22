@@ -11,8 +11,13 @@ Every notable change to Organic Framework, newest first. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `of send --alarm`, for the alerts of a service (`OF_AUTOMATION=1`): the relay types it into a session that is working at once, where other messages wait up to 5 minutes for a pause. `--urgent` still changes nothing, and now says so.
+
 ### Fixed
 
+- `of inbox` lists the messages that need an answer before the `--fyi` ones, and its first line says how many it leaves out. It shows at most 100, oldest first, so a long tail of old FYI messages hid everything new.
 - `of inbox --from <position>` no longer opens the inbox of another position from an agent's session; it is refused like `of send --from`.
 
 ## [0.2.0] - 2026-11-20

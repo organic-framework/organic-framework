@@ -19,7 +19,7 @@ use rustls::{ClientConfig, RootCertStore};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Write as _};
 use std::net::IpAddr;
@@ -1427,6 +1427,23 @@ fn is_pull_only(pull_only: &HashSet<String>, to: &str) -> bool {
     false
 }
 
+/// An alarm: a service sent it with `of send --alarm`.
+fn is_alarm(m: &Value) -> bool {
+    m.get("priority").and_then(|v| v.as_str()) == Some("urgent")
+}
+
+/// Whether these messages may go into a session that is working: an alarm at once, any other after `WORKING_AFTER_S`.
+fn may_enter_working(batch: &[Value], now: f64) -> bool {
+    batch.iter().any(|m| {
+        is_alarm(m)
+            || m.get("created_at")
+                .and_then(|v| v.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| (now - dt.timestamp() as f64) >= WORKING_AFTER_S)
+                .unwrap_or(false)
+    })
+}
+
 async fn deliver_to_pane(
     terminal_bin: &str,
     pane: &str,
@@ -1711,7 +1728,9 @@ pub async fn run_relay(opts: RelayOpts) -> Result<()> {
                         }
                         // Group deliverable messages by recipient position
                         let snapshot = holders_c.lock().unwrap().clone();
-                        let mut by_to: HashMap<String, Vec<Value>> = HashMap::new();
+                        // Alarms sort first and go alone: a wait for another session does not hold them up, and ordinary
+                        // messages do not enter a working session along with them.
+                        let mut by_to: BTreeMap<(bool, String), Vec<Value>> = BTreeMap::new();
                         for m in msgs {
                             let mid = m.get("msg_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let to = m.get("to").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1810,11 +1829,11 @@ pub async fn run_relay(opts: RelayOpts) -> Result<()> {
                                 }
                                 continue;
                             }
-                            by_to.entry(to).or_default().push(m);
+                            by_to.entry((!is_alarm(&m), to)).or_default().push(m);
                         }
 
                         let pull_only_res = load_pull_only(&st_dir);
-                        for (to, batch) in by_to {
+                        for ((_, to), batch) in by_to {
                             if let Err(ref e) = pull_only_res {
                                 eprintln!("of-relay-rs: malformed relay-pull-only.json, deferring {to}: {e}");
                                 for m in &batch {
@@ -1879,13 +1898,7 @@ pub async fn run_relay(opts: RelayOpts) -> Result<()> {
                                 .map(format_relay_frame)
                                 .collect::<Vec<_>>()
                                 .join("\n\n");
-                            let working_ok = batch.iter().any(|m| {
-                                m.get("created_at")
-                                    .and_then(|v| v.as_str())
-                                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                                    .map(|dt| (now_epoch() - dt.timestamp() as f64) >= WORKING_AFTER_S)
-                                    .unwrap_or(false)
-                            });
+                            let working_ok = may_enter_working(&batch, now_epoch());
                             let sender = batch[0]
                                 .get("from")
                                 .and_then(|v| v.as_str())
@@ -2069,6 +2082,19 @@ mod tests {
         assert!(out.contains("\u{ff20}/etc/passwd"));
         assert!(out.contains("\u{ff20}file.txt"));
         assert!(out.contains("a.b+1@example.com"));
+    }
+
+    #[test]
+    fn an_alarm_enters_a_working_session_at_once_and_other_mail_after_five_minutes() {
+        let now = 1_800_000_000.0;
+        let message = |priority: &str, age_s: i64| {
+            let created = chrono::DateTime::from_timestamp(now as i64 - age_s, 0).unwrap().to_rfc3339();
+            json!({ "priority": priority, "created_at": created })
+        };
+        assert!(may_enter_working(&[message("urgent", 0)], now));
+        assert!(!may_enter_working(&[message("normal", 0), message("normal", 299)], now));
+        assert!(may_enter_working(&[message("normal", 0), message("normal", 300)], now));
+        assert!(!may_enter_working(&[json!({})], now));
     }
 
     #[test]
