@@ -1222,7 +1222,7 @@ pub struct SendArgs {
     pub allow_inactive: bool,
 }
 
-fn check_send_from_spoof(
+fn check_from_is_own(
     automation: bool,
     held_pos: Option<&str>,
     held_org: Option<&str>,
@@ -1273,7 +1273,7 @@ pub async fn cmd_send(args: SendArgs) -> Result<()> {
     let automation = std::env::var("OF_AUTOMATION").ok().as_deref() == Some("1");
     let held_pos = std::env::var("OF_POSITION").ok();
     let held_org = std::env::var("OF_ORG").ok();
-    check_send_from_spoof(
+    check_from_is_own(
         automation,
         held_pos.as_deref(),
         held_org.as_deref(),
@@ -1330,6 +1330,14 @@ pub async fn cmd_inbox(args: InboxArgs) -> Result<()> {
     let config_dir = default_config_dir();
     let state_dir = default_state_dir();
     let org = resolve_org(&config_dir, args.org.as_deref())?;
+    // The session of the asked position is looked up below and sent along, so the server cannot tell who asks.
+    check_from_is_own(
+        std::env::var("OF_AUTOMATION").ok().as_deref() == Some("1"),
+        std::env::var("OF_POSITION").ok().as_deref(),
+        std::env::var("OF_ORG").ok().as_deref(),
+        &org.name,
+        args.from.as_deref(),
+    )?;
     let pos = resolve_position(args.from.as_deref())?;
     let machine_id = load_machine_id(&state_dir);
     let server_url = resolve_server_url(&org, &config_dir)?;
@@ -3383,18 +3391,18 @@ mod tests {
     }
 
     #[test]
-    fn send_from_spoof_checks_org_and_position_while_allowing_automation() {
+    fn from_is_own_checks_org_and_position_while_allowing_automation() {
         // Different position refused
-        assert!(check_send_from_spoof(false, Some("ops_keeper"), Some("acme"), "acme", Some("other_pos")).is_err());
+        assert!(check_from_is_own(false, Some("ops_keeper"), Some("acme"), "acme", Some("other_pos")).is_err());
         // Different org prefix refused even when bare position matches
-        assert!(check_send_from_spoof(false, Some("ops_keeper"), Some("acme"), "acme", Some("other_org:ops_keeper")).is_err());
+        assert!(check_from_is_own(false, Some("ops_keeper"), Some("acme"), "acme", Some("other_org:ops_keeper")).is_err());
         // Same org + same position allowed
-        assert!(check_send_from_spoof(false, Some("ops_keeper"), Some("acme"), "acme", Some("acme:ops_keeper")).is_ok());
-        assert!(check_send_from_spoof(false, Some("ops_keeper"), Some("acme"), "acme", Some("ops_keeper")).is_ok());
-        // Automation bypasses interactive spoof guard
-        assert!(check_send_from_spoof(true, Some("ops_keeper"), Some("acme"), "acme", Some("other_pos")).is_ok());
+        assert!(check_from_is_own(false, Some("ops_keeper"), Some("acme"), "acme", Some("acme:ops_keeper")).is_ok());
+        assert!(check_from_is_own(false, Some("ops_keeper"), Some("acme"), "acme", Some("ops_keeper")).is_ok());
+        // Automation acts for other positions
+        assert!(check_from_is_own(true, Some("ops_keeper"), Some("acme"), "acme", Some("other_pos")).is_ok());
         // Unset OF_POSITION allowed
-        assert!(check_send_from_spoof(false, None, None, "acme", Some("other_pos")).is_ok());
+        assert!(check_from_is_own(false, None, None, "acme", Some("other_pos")).is_ok());
     }
 
     #[test]
