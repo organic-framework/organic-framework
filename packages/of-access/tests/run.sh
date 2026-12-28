@@ -68,6 +68,31 @@ return {
       installation_id = "999999",
       pem_path = "/srv/secrets/github-legacy.pem",
     },
+    ["github-granted"] = {
+      kind = "github_app",
+      app_id = "654321",
+      installation_id = "999998",
+      pem_path = "/srv/secrets/github-granted.pem",
+      positions = { "acme_dev" },
+      require_grant = "release-window",
+    },
+    ["github-granted-profile"] = {
+      kind = "github_app",
+      app_id = "654321",
+      installation_id = "999997",
+      pem_path = "/srv/secrets/github-granted.pem",
+      default_profile = "rw",
+      profiles = {
+        ["rw"] = { positions = { "acme_dev" }, require_grant = "release-window" },
+      },
+    },
+    ["github-grant-only"] = {
+      kind = "github_app",
+      app_id = "654321",
+      installation_id = "999996",
+      pem_path = "/srv/secrets/github-granted.pem",
+      require_grant = "release-window",
+    },
     ["custom-broker"] = {
       kind = "jwt_exchange_rs256",
       issuer = "broker-app",
@@ -113,7 +138,8 @@ def run_cmd(verb, ctx):
 # 1. Verify door_plan compiles profiles, canonical JSON exchange_body, scope_summary, and backward compat
 plan = run_cmd("doors", {"state_dir": "/tmp/of-state"})
 by_name = {d["name"]: d for d in plan["token_doors"]}
-assert set(by_name.keys()) == {"github", "github-restricted", "github-legacy", "custom-broker"}, by_name.keys()
+granted_doors = {"github-granted", "github-granted-profile", "github-grant-only"}
+assert set(by_name.keys()) == {"github", "github-restricted", "github-legacy", "custom-broker"} | granted_doors, by_name.keys()
 
 gh = by_name["github"]
 assert gh["kind"] == "jwt_exchange_rs256"
@@ -165,6 +191,24 @@ leg = by_name["github-legacy"]
 assert leg["pem_path"] == "/srv/secrets/github-legacy.pem"
 assert "profiles" not in leg or leg["profiles"] is None
 assert "exchange_body" not in leg or leg["exchange_body"] is None
+
+# Without a list the door is open to everybody; a list whose grants ran out is empty, not missing
+assert "identities" not in leg or leg["identities"] is None
+assert by_name["github-granted"]["identities"] == []
+assert by_name["github-granted-profile"]["profiles"]["rw"]["positions"] == []
+assert by_name["github-grant-only"]["identities"] == []
+held = {"grants": [{"id": "release-window", "subject": "acme_dev"}]}
+with_grant = {d["name"]: d for d in run_cmd("doors", {"state_dir": "/tmp/of-state", **held})["token_doors"]}
+assert with_grant["github-granted"]["identities"] == ["acme_dev"]
+assert with_grant["github-granted-profile"]["profiles"]["rw"]["positions"] == ["acme_dev"]
+assert with_grant["github-grant-only"]["identities"] == []
+for position, ctx, expected in [
+    ("acme_dev", {}, set()),
+    ("acme_dev", held, {"github-granted", "github-granted-profile"}),
+    ("ci_keeper", held, set()),
+]:
+    got = set(run_cmd("access", {"position": position, **ctx})["profiles"]) & granted_doors
+    assert got == expected, (position, ctx, got)
 
 # Generic jwt_exchange_rs256 with string and table exchange_body
 cb = by_name["custom-broker"]

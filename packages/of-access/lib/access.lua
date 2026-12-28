@@ -70,6 +70,20 @@ local function list_contains(arr, val)
   return false
 end
 
+--- The positions of `list` that hold the grant. nil: no list was declared, so everybody may use it.
+--- An empty list lets nobody in, also when the last grant ran out. A grant without a list names
+--- nobody the host could check, so that is an empty list too.
+local function granted_positions(list, grants, grant_id, now_iso)
+  if list == nil and (not grant_id or grant_id == "") then return nil end
+  local out = {}
+  for _, pos in ipairs(list or {}) do
+    if has_grant(grants, pos, grant_id, now_iso) then
+      out[#out + 1] = pos
+    end
+  end
+  return out
+end
+
 local function json_escape_str(s)
   return '"' .. s:gsub('[%z\1-\31\\"]', function(c)
     if c == '"' then return '\\"'
@@ -182,7 +196,7 @@ end
 local function resolve_token_door_profile(d, pnames, position, grants, now_iso)
   if type(d.profiles) ~= "table" or #pnames == 0 then
     local list = d.positions or d.identities
-    if type(list) == "table" and #list > 0 then
+    if type(list) == "table" then
       local exact = position ~= "*" and list_contains(list, position)
       local wild = list_contains(list, "*")
       if (exact or wild or d.default == true) and has_grant(grants, position, d.require_grant, now_iso) then
@@ -190,7 +204,7 @@ local function resolve_token_door_profile(d, pnames, position, grants, now_iso)
       end
       return nil
     end
-    if has_grant(grants, position, d.require_grant, now_iso) then
+    if granted_positions(nil, grants, d.require_grant, now_iso) == nil then
       return "default", "default", compile_token_exchange_body(d.kind, d), compile_scope_summary(d)
     end
     return nil
@@ -233,11 +247,11 @@ local function resolve_token_door_profile(d, pnames, position, grants, now_iso)
     end
   end
 
-  -- 3. Explicit default_profile / p.default fallback when its positions list is empty
+  -- 3. Explicit default_profile / p.default fallback when it declares no positions list
   if type(d.default_profile) == "string" and type(d.profiles[d.default_profile]) == "table" then
     local dp = d.profiles[d.default_profile]
     local plist = dp.positions or dp.identities
-    if (type(plist) ~= "table" or #plist == 0) and has_grant(grants, position, dp.require_grant, now_iso) then
+    if granted_positions(plist, grants, dp.require_grant, now_iso) == nil then
       return finish(d.default_profile, dp, "default")
     end
   end
@@ -245,7 +259,7 @@ local function resolve_token_door_profile(d, pnames, position, grants, now_iso)
     local p = d.profiles[pk]
     if type(p) == "table" and p.default == true then
       local plist = p.positions or p.identities
-      if (type(plist) ~= "table" or #plist == 0) and has_grant(grants, position, p.require_grant, now_iso) then
+      if granted_positions(plist, grants, p.require_grant, now_iso) == nil then
         return finish(pk, p, "default")
       end
     end
@@ -341,12 +355,7 @@ function M.door_plan(ctx)
           if not extra["Accept"] then extra["Accept"] = "application/vnd.github+json" end
           if not extra["X-GitHub-Api-Version"] then extra["X-GitHub-Api-Version"] = "2022-11-28" end
         end
-        local allowed_ids = {}
-        for _, pos in ipairs(d.positions or d.identities or {}) do
-          if has_grant(grants, pos, d.require_grant, now_iso) then
-            allowed_ids[#allowed_ids + 1] = pos
-          end
-        end
+        local allowed_ids = granted_positions(d.positions or d.identities, grants, d.require_grant, now_iso)
         local top_exchange_body = compile_token_exchange_body(d.kind, d)
         local top_scope_summary = compile_scope_summary(d)
         local compiled_profiles = nil
@@ -358,14 +367,8 @@ function M.door_plan(ctx)
           for _, pk in ipairs(pnames) do
             local p = d.profiles[pk]
             if type(p) == "table" then
-              local prof_positions = {}
-              for _, pos in ipairs(p.positions or p.identities or {}) do
-                if has_grant(grants, pos, p.require_grant, now_iso) then
-                  prof_positions[#prof_positions + 1] = pos
-                end
-              end
               compiled_profiles[pk] = {
-                positions = prof_positions,
+                positions = granted_positions(p.positions or p.identities, grants, p.require_grant, now_iso),
                 exchange_body = compile_token_exchange_body(d.kind, p),
                 scope_summary = compile_scope_summary(p),
                 default = (p.default == true) or (d.default_profile == pk) or nil,
@@ -386,7 +389,7 @@ function M.door_plan(ctx)
           credential_username = d.credential_username or "x-access-token",
           extra_headers = extra,
           emit_tokens_dir = d.emit_tokens_dir or (state_dir .. "/doors/" .. name),
-          identities = (#allowed_ids > 0) and allowed_ids or nil,
+          identities = allowed_ids,
           default_profile = d.default_profile,
           exchange_body = top_exchange_body,
           scope_summary = top_scope_summary,

@@ -348,8 +348,9 @@ pub struct ProxyProfileSpec {
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct TokenDoorProfile {
+    /// `None`: no list was declared. An empty list lets nobody in.
     #[serde(default)]
-    pub positions: Vec<String>,
+    pub positions: Option<Vec<String>>,
     #[serde(default)]
     pub exchange_body: Option<Value>,
     #[serde(default)]
@@ -378,6 +379,7 @@ pub struct TokenDoorSpec {
     pub extra_headers: HashMap<String, String>,
     #[serde(default)]
     pub emit_tokens_dir: Option<String>,
+    /// `None`: no list was declared, the door is open to everybody. An empty list lets nobody in.
     #[serde(default)]
     pub identities: Option<Vec<String>>,
     #[serde(default)]
@@ -1878,7 +1880,7 @@ pub fn resolve_token_profile<'a>(
     let pos = position.trim();
     if spec.profiles.is_empty() {
         if let Some(ids) = &spec.identities {
-            if !ids.is_empty() && !ids.iter().any(|id| id == pos || id == "*") {
+            if !ids.iter().any(|id| id == pos || id == "*") {
                 return None;
             }
         }
@@ -1900,7 +1902,7 @@ pub fn resolve_token_profile<'a>(
 
     if !pos.is_empty() && pos != "*" {
         for (pname, prof) in &spec.profiles {
-            if prof.positions.iter().any(|p| p == pos) {
+            if prof.names(pos) {
                 return Some(make(pname, prof));
             }
         }
@@ -1908,26 +1910,26 @@ pub fn resolve_token_profile<'a>(
 
     if let Some(dp_name) = spec.default_profile.as_deref() {
         if let Some(dp) = spec.profiles.get(dp_name) {
-            if dp.positions.iter().any(|p| p == "*") {
+            if dp.names("*") {
                 return Some(make(dp_name, dp));
             }
         }
     }
     for (pname, prof) in &spec.profiles {
-        if prof.positions.iter().any(|p| p == "*") {
+        if prof.names("*") {
             return Some(make(pname, prof));
         }
     }
 
     if let Some(dp_name) = spec.default_profile.as_deref() {
         if let Some(dp) = spec.profiles.get(dp_name) {
-            if dp.positions.is_empty() {
+            if dp.positions.is_none() {
                 return Some(make(dp_name, dp));
             }
         }
     }
     for (pname, prof) in &spec.profiles {
-        if prof.default && prof.positions.is_empty() {
+        if prof.default && prof.positions.is_none() {
             return Some(make(pname, prof));
         }
     }
@@ -2494,12 +2496,18 @@ async fn run_scoped_remote_stream(
     });
 }
 
+impl TokenDoorProfile {
+    fn names(&self, position: &str) -> bool {
+        self.positions.iter().flatten().any(|p| p == position)
+    }
+}
+
 /// Whom a token door hands a token to; "default" stands for everybody.
 fn token_door_identities(spec: &TokenDoorSpec) -> Vec<String> {
     if !spec.profiles.is_empty() {
         let mut id_set = BTreeSet::new();
         for prof in spec.profiles.values() {
-            for p in &prof.positions {
+            for p in prof.positions.iter().flatten() {
                 if p == "*" {
                     id_set.insert("default".to_string());
                 } else if !p.is_empty() {
@@ -2525,7 +2533,7 @@ fn token_door_identities(spec: &TokenDoorSpec) -> Vec<String> {
             .collect()
     } else {
         match &spec.identities {
-            Some(list) if !list.is_empty() => {
+            Some(list) => {
                 let mut id_set = BTreeSet::new();
                 for id in list {
                     if id == "*" {
@@ -2536,7 +2544,7 @@ fn token_door_identities(spec: &TokenDoorSpec) -> Vec<String> {
                 }
                 id_set.into_iter().collect()
             }
-            _ => vec!["default".to_string()],
+            None => vec!["default".to_string()],
         }
     }
 }
@@ -2555,7 +2563,7 @@ impl TokenDoorSpec {
         let mut fixed = self.clone();
         fixed.identities = None;
         for prof in fixed.profiles.values_mut() {
-            prof.positions.clear();
+            prof.positions = None;
         }
         fixed
     }
@@ -2564,7 +2572,7 @@ impl TokenDoorSpec {
     fn lists_everybody(&self) -> bool {
         self.identities
             .iter()
-            .chain(self.profiles.values().map(|p| &p.positions))
+            .chain(self.profiles.values().filter_map(|p| p.positions.as_ref()))
             .flatten()
             .any(|id| id == "*" || id == "default")
     }
@@ -2575,13 +2583,13 @@ fn bind_token_door(spec: &TokenDoorSpec, running: Option<&TokenDoorRuntime>) -> 
     let emit_dir = prepare_emit_dir(spec.emit_tokens_dir.as_deref())?;
     let in_use = running.map(|rt| tokens_in_use(&rt.bindings)).unwrap_or_default();
     let mut ids = token_door_identities(spec);
-    // A token door without a list serves everybody. A list that ran empty must not become that.
+    // A token door that never declared a list serves everybody. A reload must not turn a list into that.
     if running.is_some() && !in_use.contains_key("default") && !spec.lists_everybody() {
         let named = ids.len();
         ids.retain(|id| id != "default");
         if ids.len() < named {
             eprintln!(
-                "of-doors: reload: token:{} has an empty list, which opens it to everybody at the next start; a reload does not open it",
+                "of-doors: reload: token:{} no longer declares a list, which opens it to everybody at the next start; a reload does not open it",
                 spec.name
             );
         }
@@ -4561,7 +4569,7 @@ mod tests {
         profiles.insert(
             "standard".to_string(),
             TokenDoorProfile {
-                positions: vec!["*".to_string()],
+                positions: Some(vec!["*".to_string()]),
                 exchange_body: Some(Value::String(
                     r#"{"permissions":{"actions":"read","contents":"write"}}"#.to_string(),
                 )),
@@ -4572,7 +4580,7 @@ mod tests {
         profiles.insert(
             "actions-write".to_string(),
             TokenDoorProfile {
-                positions: vec!["ci_keeper".to_string(), "bot_operator".to_string()],
+                positions: Some(vec!["ci_keeper".to_string(), "bot_operator".to_string()]),
                 exchange_body: Some(json!({
                     "permissions": { "actions": "write", "contents": "write" },
                     "repositories": ["repo-a"]
@@ -5426,14 +5434,47 @@ mod tests {
             doors.reload_from_disk().unwrap();
             assert_eq!(token_answer(&bed, &vcs).await["status"], 401);
             assert_eq!(exec_answer(&bed, &hosts).await, "unknown exec door \"hosts\"");
-            // A token door without a list means "everybody" at start; a reload must not open it
             assert!(!Path::new(&bed.path("vcs/default.token")).exists());
         }
+
+        // Nor does a list that is taken out altogether open a running door
+        let mut no_list = socket_manifest(&bed, &[]);
+        no_list["token_doors"][0].as_object_mut().unwrap().remove("identities");
+        bed.write_manifest(&no_list);
+        doors.reload_from_disk().unwrap();
+        assert_eq!(token_answer(&bed, &vcs).await["status"], 401);
+        assert!(!Path::new(&bed.path("vcs/default.token")).exists());
 
         bed.write_manifest(&socket_manifest(&bed, &["acme_writer"]));
         doors.reload_from_disk().unwrap();
         assert_eq!(token_answer(&bed, &vcs).await["ok"], true);
         assert_eq!(exec_answer(&bed, &hosts).await, "target host not in profile allowlist");
+    }
+
+    #[test]
+    fn an_empty_list_lets_nobody_in_and_a_missing_one_everybody() {
+        let served = |fields: Value| -> Vec<String> {
+            let mut door = json!({
+                "name": "vcs", "kind": "app", "issuer": "1", "pem_path": "/unused.pem",
+                "exchange_host": "127.0.0.1", "exchange_path": "/",
+            });
+            for (key, value) in fields.as_object().unwrap() {
+                door[key] = value.clone();
+            }
+            let spec: TokenDoorSpec = serde_json::from_value(door).unwrap();
+            let ids = token_door_identities(&spec);
+            assert_eq!(ids.is_empty(), resolve_token_profile(&spec, "default").is_none());
+            assert_eq!(ids.is_empty(), resolve_token_profile(&spec, "acme_writer").is_none());
+            ids
+        };
+        let nobody: Vec<String> = Vec::new();
+
+        assert_eq!(served(json!({})), ["default"]);
+        assert_eq!(served(json!({ "identities": [] })), nobody);
+        assert_eq!(served(json!({ "profiles": { "read": { "default": true } } })), ["default"]);
+        assert_eq!(served(json!({ "profiles": { "read": { "default": true, "positions": [] } } })), nobody);
+        assert_eq!(served(json!({ "default_profile": "read", "profiles": { "read": {} } })), ["default"]);
+        assert_eq!(served(json!({ "default_profile": "read", "profiles": { "read": { "positions": [] } } })), nobody);
     }
 
     #[test]
