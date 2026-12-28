@@ -64,6 +64,8 @@ The process reads `Benchfile.lock` and the active grants again, evaluates the sa
 
 **Files of removed identities** go at every start and every reload that could read the lock and the active grants. A door removes only what it wrote itself: a file of these three kinds with a door token in it, in the folder it hands its files out in. The folder of a door that is no longer declared is not looked at; remove it by hand.
 
+**Two organizations on one machine, under one user,** share `~/.local/state/of` and with it the folder of every door that has the same name in both, and the files there count as old for the organization that does not name them. Start each `of-rs up` with a state folder of its own (`--state-dir`), or give such doors folders of their own (`emit_tokens_dir`, `emit_client_configs_dir`).
+
 `SIGHUP` used to end the process, and no longer does, also when the terminal it runs in is closed. Stop it with Ctrl-C or `SIGTERM`.
 
 ## Declarative Harness Profile Compilation (`of-sync-profiles`)
