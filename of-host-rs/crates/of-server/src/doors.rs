@@ -514,6 +514,93 @@ fn prepare_emit_dir(configured: Option<&str>) -> Result<Option<PathBuf>> {
     Ok(Some(dir))
 }
 
+/// The folders the doors hand their login files out in, each with the identities whose files stay.
+#[derive(Default)]
+struct LoginFolders(BTreeMap<PathBuf, BTreeSet<String>>);
+
+impl LoginFolders {
+    /// Everybody the manifest names, also in a profile that did not load or a door that did not open.
+    fn declared_by(manifest: &DoorManifest) -> Self {
+        let mut folders = Self::default();
+        for door in &manifest.http_proxies {
+            let folder = door.emit_client_configs_dir.as_deref();
+            for prof in &door.profiles {
+                folders.keep(folder, prof.identities.iter().map(String::as_str));
+                folders.keep(folder, prof.default.then_some("default"));
+            }
+        }
+        for door in &manifest.mcp_doors {
+            for prof in &door.profiles {
+                folders.keep(door.emit_tokens_dir.as_deref(), prof.identities.iter().map(String::as_str));
+            }
+        }
+        for door in &manifest.token_doors {
+            folders.keep(door.emit_tokens_dir.as_deref(), token_door_identities(door).iter().map(String::as_str));
+        }
+        for door in &manifest.exec_doors {
+            for prof in &door.profiles {
+                folders.keep(door.emit_tokens_dir.as_deref(), prof.identities.iter().map(String::as_str));
+            }
+        }
+        folders
+    }
+
+    fn keep<'a>(&mut self, folder: Option<&str>, identities: impl IntoIterator<Item = &'a str>) {
+        if let Some(dir) = folder {
+            let kept = self.0.entry(expand_home(dir)).or_default();
+            kept.extend(identities.into_iter().map(str::to_string));
+        }
+    }
+
+    fn keep_bound<B: Bound>(&mut self, folder: Option<&str>, bindings: &[(String, B)]) {
+        self.keep(folder, bindings.iter().map(|(_, bound)| bound.identity()));
+    }
+
+    /// Remove the login files of everybody else. Whatever a door did not write stays.
+    fn remove_old_files(self) {
+        // Two doors may share a folder and spell it differently.
+        let mut folders: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        for (dir, identities) in self.0 {
+            if let Ok(dir) = fs::canonicalize(dir) {
+                folders.entry(dir).or_default().extend(identities);
+            }
+        }
+        for (dir, identities) in folders {
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            let mut removed = 0usize;
+            for path in entries.flatten().map(|entry| entry.path()) {
+                let identity = path.file_stem().and_then(|stem| stem.to_str());
+                if identity.is_none_or(|id| identities.contains(id)) || !is_login_file(&path) {
+                    continue;
+                }
+                match fs::remove_file(&path) {
+                    Ok(()) => removed += 1,
+                    Err(e) => eprintln!("of-doors: cannot remove the old login file {}: {e}", path.display()),
+                }
+            }
+            if removed > 0 {
+                eprintln!("of-doors: {}: removed {removed} login files of identities without access", dir.display());
+            }
+        }
+    }
+}
+
+/// Whether a door wrote this file: one of its kinds, with a door token in it. A link is never one.
+fn is_login_file(path: &Path) -> bool {
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("token") => read_stable_token(path).is_some(),
+        Some("url" | "kubeconfig") => fs::read_to_string(path).is_ok_and(|text| {
+            text.split("/d/").skip(1).any(|rest| {
+                rest.as_bytes().get(..64).is_some_and(|tok| tok.iter().all(u8::is_ascii_hexdigit))
+            })
+        }),
+        _ => false,
+    }
+}
+
 type ProxyBindings = Vec<(String, BoundIdentity)>;
 type McpBindings = Vec<(String, BoundMcpIdentity)>;
 type ExecBindings = Vec<(String, BoundExecIdentity)>;
@@ -4107,6 +4194,9 @@ impl DeclaredDoors {
                 &manifest.exec_doors,
             );
         }
+        let mut folders = LoginFolders::declared_by(&manifest);
+        running.keep_served(&mut folders);
+        folders.remove_old_files();
         for door in running.not_open(&manifest) {
             eprintln!("of-doors: reload: {door} is declared but not open, opening it needs a restart");
         }
@@ -4115,6 +4205,27 @@ impl DeclaredDoors {
 }
 
 impl RunningDoors {
+    /// A door that a reload left as it is may serve more identities than the manifest names now.
+    fn keep_served(&self, folders: &mut LoginFolders) {
+        for door in &self.proxies {
+            folders.keep_bound(door.spec.emit_client_configs_dir.as_deref(), &door.bindings.now());
+        }
+        for door in &self.mcps {
+            folders.keep_bound(door.spec.emit_tokens_dir.as_deref(), &door.state.bindings.now());
+        }
+        if let Some(socket) = &self.socket {
+            let open = socket.doors.now();
+            for door in open.tokens.values() {
+                folders.keep_bound(door.spec.emit_tokens_dir.as_deref(), &door.bindings);
+            }
+            for spec in &socket.exec_specs {
+                if let Some(bindings) = open.execs.get(&spec.name) {
+                    folders.keep_bound(spec.emit_tokens_dir.as_deref(), bindings);
+                }
+            }
+        }
+    }
+
     /// The doors of the manifest that this process did not open at start.
     fn not_open(&self, manifest: &DoorManifest) -> Vec<String> {
         let mut open: HashSet<String> = HashSet::new();
@@ -4160,12 +4271,17 @@ pub async fn start_declared_doors(
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut active_doors = Vec::new();
     let mut running = RunningDoors::default();
-    let grants = load_active_grants(project).unwrap_or_else(|_| json!([]));
-    match evaluate_door_manifest(project, org, state_dir, lock, grants) {
+    let grants = load_active_grants(project);
+    // Without the grants, whoever has access only by one would look like somebody without any.
+    let everybody_is_named = grants.is_ok();
+    match evaluate_door_manifest(project, org, state_dir, lock, grants.unwrap_or_else(|_| json!([]))) {
         Ok(None) => {}
         Err(e) => eprintln!("of-doors: {e:#}"),
         Ok(Some(manifest)) => {
             let sock = manifest.socket_path(state_dir);
+            if everybody_is_named {
+                LoginFolders::declared_by(&manifest).remove_old_files();
+            }
             for proxy in manifest.http_proxies {
                 match start_http_proxy(proxy, org.to_string(), Arc::clone(&stores)).await {
                     Ok(door) => {
@@ -5447,8 +5563,12 @@ mod tests {
 
         bed.write_manifest(&socket_manifest(&bed, &["acme_writer"]));
         doors.reload_from_disk().unwrap();
-        assert_eq!(token_answer(&bed, &vcs).await["ok"], true);
-        assert_eq!(exec_answer(&bed, &hosts).await, "target host not in profile allowlist");
+        // Who comes back gets a new token; the old one stays refused
+        assert_eq!(token_answer(&bed, &vcs).await["status"], 401);
+        assert_eq!(exec_answer(&bed, &hosts).await, "invalid exec door token");
+        assert_eq!(token_answer(&bed, &bed.token("vcs", "acme_writer")).await["ok"], true);
+        let known = exec_answer(&bed, &bed.token("hosts", "acme_writer")).await;
+        assert_eq!(known, "target host not in profile allowlist");
     }
 
     #[test]
@@ -5493,6 +5613,104 @@ mod tests {
             ListChange::between(&before.placement(), &after.placement()),
             ListChange { now: 4, added: 1, removed: 1, moved: 1 }
         );
+    }
+
+    /// An MCP door per entry: its name, its folder and who may use it.
+    async fn folders_manifest(doors: &[(&str, String, &[&str])]) -> Value {
+        let mut declared = Vec::new();
+        for (name, folder, identities) in doors {
+            declared.push(json!({
+                "name": name,
+                "bind": format!("127.0.0.1:{}", free_port().await),
+                "upstream_url": "http://127.0.0.1:9/mcp",
+                "emit_tokens_dir": folder,
+                "profiles": [{ "name": "ro", "identities": identities }],
+            }));
+        }
+        json!({ "mcp_doors": declared })
+    }
+
+    fn files_in(bed: &ReloadBed, folder: &str) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(bed.path(folder))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_reload_removes_the_login_files_of_whoever_lost_access() {
+        let bed = ReloadBed::new("files");
+        let mut manifest = folders_manifest(&[("notes", bed.path("notes"), &["acme_reader", "acme_writer"])]).await;
+        let (_, doors) = bed.start(&manifest).await;
+        let reader = bed.token("notes", "acme_reader");
+        // Not written by a door: another kind, no door token inside, a link
+        fs::write(bed.path("notes/acme_writer.txt"), "note").unwrap();
+        fs::write(bed.path("notes/other.token"), "from somebody else\n").unwrap();
+        fs::write(bed.path("notes/other.url"), "http://127.0.0.1:1/d/short\n").unwrap();
+        std::os::unix::fs::symlink(bed.path("notes/acme_reader.token"), bed.path("notes/link.token")).unwrap();
+        let kept = ["acme_reader.token", "acme_reader.url", "acme_writer.txt", "link.token", "other.token", "other.url"];
+
+        manifest["mcp_doors"][0]["profiles"][0]["identities"] = json!(["acme_reader"]);
+        bed.write_manifest(&manifest);
+        doors.reload_from_disk().unwrap();
+        assert_eq!(files_in(&bed, "notes"), kept);
+        assert_eq!(bed.token("notes", "acme_reader"), reader);
+
+        // A door that needs a restart still serves whom it served, so their files stay
+        manifest["mcp_doors"][0]["upstream_url"] = json!("http://127.0.0.1:9/other");
+        manifest["mcp_doors"][0]["profiles"][0]["identities"] = json!([]);
+        bed.write_manifest(&manifest);
+        doors.reload_from_disk().unwrap();
+        assert_eq!(files_in(&bed, "notes"), kept);
+    }
+
+    #[tokio::test]
+    async fn a_start_removes_old_login_files_unless_the_grants_cannot_be_read() {
+        let bed = ReloadBed::new("start-files");
+        let token = "ab".repeat(32);
+        let old = || {
+            fs::create_dir_all(bed.path("notes")).unwrap();
+            write_stable_token(Path::new(&bed.path("notes/gone.token")), &token).unwrap();
+            fs::write(bed.path("notes/gone.url"), format!("http://127.0.0.1:1/d/{token}\n")).unwrap();
+            write_zero_secret_client_config(Path::new(&bed.path("notes/gone.kubeconfig")), "127.0.0.1:1", "api", "gone", &token)
+                .unwrap();
+        };
+        let reader = ["acme_reader.token", "acme_reader.url"];
+
+        old();
+        bed.start(&folders_manifest(&[("notes", bed.path("notes"), &["acme_reader"])]).await).await;
+        assert_eq!(files_in(&bed, "notes"), reader);
+
+        old();
+        fs::create_dir_all(bed.project().join("registry")).unwrap();
+        fs::write(bed.project().join("registry/grants.yaml"), "grants: [").unwrap();
+        bed.start(&folders_manifest(&[("notes", bed.path("notes"), &["acme_reader"])]).await).await;
+        assert_eq!(files_in(&bed, "notes"), [&reader[..], &["gone.kubeconfig", "gone.token", "gone.url"]].concat());
+    }
+
+    #[tokio::test]
+    async fn doors_that_share_a_folder_leave_each_others_login_files() {
+        let bed = ReloadBed::new("shared-files");
+        let spelled_differently = format!("{}/./", bed.path("both"));
+        let both = [("notes", bed.path("both"), &["acme_reader"][..]), ("mail", spelled_differently, &["acme_writer"][..])];
+        let (_, doors) = bed.start(&folders_manifest(&both).await).await;
+        doors.reload_from_disk().unwrap();
+        assert_eq!(files_in(&bed, "both"), ["acme_reader.token", "acme_reader.url", "acme_writer.token", "acme_writer.url"]);
+    }
+
+    #[test]
+    fn a_profile_that_did_not_load_keeps_its_login_files() {
+        let bed = ReloadBed::new("unloaded-files");
+        fs::create_dir_all(bed.path("api")).unwrap();
+        for id in ["acme_reader", "default", "gone"] {
+            write_stable_token(Path::new(&bed.path(&format!("api/{id}.token"))), &"cd".repeat(32)).unwrap();
+        }
+        let mut manifest = proxy_manifest(&bed, 9, &["acme_reader"]);
+        manifest["http_proxies"][0]["profiles"][0]["default"] = json!(true);
+        LoginFolders::declared_by(&serde_json::from_value(manifest).unwrap()).remove_old_files();
+        assert_eq!(files_in(&bed, "api"), ["acme_reader.token", "default.token"]);
     }
 
     #[tokio::test]
