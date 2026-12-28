@@ -360,6 +360,7 @@ pub fn render_plan(opts: &ServicesInstallOpts) -> Result<BTreeMap<PathBuf, (Stri
                 "[Unit]\nDescription=Organic Framework v2 Rust Supervisor ({org})\nAfter=network.target\n\n\
 [Service]\nType=simple\nWorkingDirectory={proj}\n{env_block}Environment=HOME={home}\n\
 ExecStart={of_rs} up --project {proj} --org {org} --bind {bind} --socket {sd}/doors/hook.sock\n\
+ExecReload=/bin/kill -HUP $MAINPID\n\
 Restart=always\nRestartSec=2\nStandardOutput=journal\nStandardError=journal\n\n\
 [Install]\nWantedBy=default.target\n",
                 org = opts.org,
@@ -586,7 +587,8 @@ mod tests {
         run_services_install(opts).unwrap();
 
         assert!(dir.join(".config/of/listen.yaml").is_file());
-        assert!(dir.join(".config/systemd/user/of-supervisor.service").is_file());
+        let sup_unit = fs::read_to_string(dir.join(".config/systemd/user/of-supervisor.service")).unwrap();
+        assert!(sup_unit.contains("\nExecReload=/bin/kill -HUP $MAINPID\nRestart=always\n"));
         assert!(dir.join(".config/systemd/user/of-server.service").is_file());
         assert!(dir.join(".config/systemd/user/of-relay.service").is_file());
         assert!(dir.join(".config/systemd/user/of-listen.service").is_file());

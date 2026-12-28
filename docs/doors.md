@@ -33,6 +33,34 @@ In OF v2, external credentials never enter agent sandboxes or harness config fil
   - Enforces `allow_tools` and `deny_tools` globs on both `tools/list` (hiding disallowed tools) and `tools/call` (returning JSON-RPC `-32001`).
 - **Audit event:** `of.door_mcp_call` (`actor`, `door`, `profile`, `method`, `tool`, `status`, `decision`).
 
+## Adding or Removing an Identity Without a Restart
+
+A restart of `of-rs up` closes every open door connection, for everybody. To change only who may use a door, change its lists in `config/access.lua`, run `of-rs bench install`, and send the process `SIGHUP`:
+
+```bash
+systemctl --user reload of-supervisor.service
+# A unit without ExecReload:
+systemctl --user kill -s HUP --kill-whom=main of-supervisor.service
+```
+
+The process reads `Benchfile.lock` and the active grants again, evaluates the same verified package as at start, and gives each open door its new lists. The log has one line per door: its name, how many identities it serves, how many were added and removed.
+
+**What a reload changes:** which identities each open door has, and which of the door's profiles each of them gets. A new identity gets its token and client files; the token of an identity that has one stays the same. HTTP proxies read their profiles' credentials again.
+
+**What needs a restart:**
+- anything else about a door: its bind address or socket, upstream, CA, headers, method and path policy, a profile's tools, hosts or scope, a new or removed profile. Such a door stays exactly as it is, its old lists included, and the log names it. Remove an identity in a change of its own, not together with such an edit;
+- a new door, and closing a door that is no longer declared;
+- a new token for an identity that has one, and a changed credential of an MCP door.
+
+**When something is wrong, the old lists stay:**
+- the lock cannot be read, a package does not match it, a grant fails its check or the manifest is invalid: nothing changes, and one line says so;
+- a profile's credential cannot be loaded: that profile keeps the identities it had, except those the manifest no longer names, and takes no new ones;
+- a token door's list runs empty: nobody is let in. At the next start a token door without a list serves everybody (`default`), as before; name at least one position, or remove the door.
+
+**A removed identity** is refused on every new connection and every new request. What it already has goes on until it ends: an open HTTP proxy connection, a running event stream or remote command, and a short-lived token that a token door handed out, until that token expires. Restart the process, and revoke the token at its issuer, when access must end at once.
+
+`SIGHUP` used to end the process, and no longer does, also when the terminal it runs in is closed. Stop it with Ctrl-C or `SIGTERM`.
+
 ## Declarative Harness Profile Compilation (`of-sync-profiles`)
 
 Once `of-supervisor` is running and has emitted per-position door configs/URLs, run `of-sync-profiles --project <org-dir>` to deterministically generate `0600` Codex profiles (`~/.codex/of-pos-<name>.config.toml`) from `Benchfile.lock` (`config/organization.lua` + `of-access:resolve_all_positions`):

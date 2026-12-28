@@ -162,6 +162,7 @@ Environment=OF_AUTOMATION=1
 Environment=SSH_AUTH_SOCK=
 Environment=HOME=%h
 ExecStart=%h/.local/bin/of-rs up --project %h/<org-repo> --org <org> --bind 127.0.0.1:7429 --socket %h/.local/state/of/doors/hook.sock
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2
 
