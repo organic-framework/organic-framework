@@ -345,6 +345,21 @@ pub fn run_before_extensions(project: &Path, target_module: &str, event: &Value)
     Ok(())
 }
 
+/// The reason an agent reads when the checking itself failed. A call too long for the instruction limit is refused with
+/// the way on instead of a Lua traceback; every other error keeps its own text.
+fn failure_reason(e: &anyhow::Error, is_command: bool) -> String {
+    let text = e.to_string();
+    if !(text.contains("bench-sandbox: ") && text.contains("instruction limit")) {
+        return text;
+    }
+    let way_on = if is_command {
+        "This command is too long to be checked. Save its script or text to a file with your file-writing tool, then run the file by its path."
+    } else {
+        "This call is too long to be checked. Send it in smaller parts."
+    };
+    format!("{way_on} (the guard's instruction limit was exceeded)")
+}
+
 /// Evaluate a harness hook against trusted org grants, matching `before` extensions, and all subscribers.
 pub fn eval_hook(project: &Path, event: &str, harness: &str, payload: Value) -> Value {
     if !payload.is_object() {
@@ -414,6 +429,8 @@ pub fn eval_hook(project: &Path, event: &str, harness: &str, payload: Value) -> 
     let now_iso = Utc::now().to_rfc3339();
     let ctx = json!({ "home": home, "cwd": cwd, "now_iso": now_iso });
 
+    let is_command = payload.pointer("/tool_input/command").is_some_and(Value::is_string);
+
     // 1. Run matching org `before` extensions BEFORE subscribed packages (when any exist)
     if !bundle.extensions.is_empty() {
         let norm_ev = match eval_call(
@@ -424,7 +441,7 @@ pub fn eval_hook(project: &Path, event: &str, harness: &str, payload: Value) -> 
         ) {
             Ok(v) => v,
             Err(e) => {
-                return json!({ "decision": "deny", "by": "hook_bus", "rule": "runtime_error", "reason": e.to_string(), "warnings": warnings, "records": [] });
+                return json!({ "decision": "deny", "by": "hook_bus", "rule": "runtime_error", "reason": failure_reason(&e, is_command), "warnings": warnings, "records": [] });
             }
         };
         let ev_kind = norm_ev.get("event").and_then(|v| v.as_str()).unwrap_or("");
@@ -476,7 +493,7 @@ pub fn eval_hook(project: &Path, event: &str, harness: &str, payload: Value) -> 
                 }
                 Err(e) => {
                     if fail_closed {
-                        return json!({ "decision": "deny", "by": format!("extensions/{}", ext.pkg), "rule": "runtime_error", "reason": e.to_string(), "event": norm_ev, "warnings": warnings, "records": [] });
+                        return json!({ "decision": "deny", "by": format!("extensions/{}", ext.pkg), "rule": "runtime_error", "reason": failure_reason(&e, is_command), "event": norm_ev, "warnings": warnings, "records": [] });
                     }
                 }
                 _ => {}
@@ -508,7 +525,7 @@ pub fn eval_hook(project: &Path, event: &str, harness: &str, payload: Value) -> 
         }
         Err(e) => {
             if fail_closed {
-                json!({ "decision": "deny", "by": "hook_bus", "rule": "runtime_error", "reason": e.to_string(), "warnings": warnings, "records": [] })
+                json!({ "decision": "deny", "by": "hook_bus", "rule": "runtime_error", "reason": failure_reason(&e, is_command), "warnings": warnings, "records": [] })
             } else {
                 warnings.push(json!({ "by": "hook_bus", "rule": "runtime_error", "reason": e.to_string() }));
                 json!({ "decision": "allow", "warnings": warnings, "records": [] })
@@ -752,5 +769,28 @@ return {
         write_file(&proj.join("packages/sec-guard/lib/helper.lua"), &orig_helper);
 
         let _ = fs::remove_dir_all(&proj);
+    }
+
+    fn failure_of(source: &str) -> anyhow::Error {
+        eval_call(BTreeMap::new(), source, "run", &[]).unwrap_err()
+    }
+
+    #[test]
+    fn a_call_too_long_to_check_says_what_to_do_instead() {
+        let e = failure_of("return { run = function() while true do end end }");
+        let command = failure_reason(&e, true);
+        assert!(command.starts_with("This command is too long to be checked. Save its script"), "{command}");
+        let other = failure_reason(&e, false);
+        assert!(other.starts_with("This call is too long to be checked."), "{other}");
+        for reason in [command, other] {
+            assert!(!reason.contains("traceback"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn every_other_failure_keeps_its_own_text() {
+        let e = failure_of("return { run = function() error('the rules file is broken') end }");
+        assert_eq!(failure_reason(&e, true), e.to_string());
+        assert!(e.to_string().contains("the rules file is broken"));
     }
 }
