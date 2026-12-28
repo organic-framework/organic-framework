@@ -5440,7 +5440,7 @@ mod tests {
     fn a_reload_reports_an_identity_that_got_another_profile() {
         let door = |list: Value| -> TokenDoorRuntime {
             let spec: TokenDoorSpec = serde_json::from_value(json!({
-                "name": "vcs", "kind": "github_app", "issuer": "1", "pem_path": "/unused.pem",
+                "name": "vcs", "kind": "app", "issuer": "1", "pem_path": "/unused.pem",
                 "exchange_host": "127.0.0.1", "exchange_path": "/", "profiles": list,
             }))
             .unwrap();
