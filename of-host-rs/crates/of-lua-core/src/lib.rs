@@ -761,7 +761,7 @@ pub fn normalize_empty_arrays(val: &mut JsonValue) {
         "cards", "panels", "unset_if_nested", "hook_events", "argv", "never_auto_move",
         "deny_read", "deny_write", "command_rules", "deny_commands", "options", "tags", "values",
         "grants", "asks", "groups", "who", "ask_ids", "stale", "dead_end", "escalation_due",
-        "positions", "answers", "protected_paths", "deny_endpoints",
+        "positions", "identities", "answers", "protected_paths", "deny_endpoints",
     ];
     match val {
         JsonValue::Object(map) => {
