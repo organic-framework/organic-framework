@@ -31,23 +31,140 @@ case "$TARGET" in
   *) echo "install-v2: no prebuilt release binary for ${TARGET} (supported: linux-x86_64, linux-aarch64, darwin-aarch64)" >&2; exit 1 ;;
 esac
 
+# Parse a GitHub release object or JSON array of release objects and print the first
+# non-draft tag_name matching ^v2\. that publishes both the target archive and SHA256SUMS.
+select_v2_release() {
+  awk -v target="$1" '
+    function finish_bare(    v) {
+      if (cur_key == "draft" && val_buf == "true") {
+        is_draft = 1
+      }
+      val_buf = ""
+    }
+    function check_obj(obj,    i, ch, in_s, esc_s, d, ad, str_buf, expect_key, after_colon, asset) {
+      in_s = 0; esc_s = 0; d = 0; ad = 0
+      str_buf = ""; cur_key = ""; val_buf = ""
+      expect_key = 1; after_colon = 0
+      tag_val = ""; is_draft = 0
+      for (i = 1; i <= length(obj); i++) {
+        ch = substr(obj, i, 1)
+        if (in_s) {
+          if (esc_s) {
+            if (d == 1 && ad == 0) str_buf = str_buf ch
+            esc_s = 0
+          } else if (ch == "\\") {
+            esc_s = 1
+          } else if (ch == "\"") {
+            in_s = 0
+            if (d == 1 && ad == 0) {
+              if (expect_key) {
+                cur_key = str_buf
+                expect_key = 0
+              } else if (after_colon && cur_key == "tag_name") {
+                tag_val = str_buf
+              }
+              str_buf = ""
+            }
+          } else if (d == 1 && ad == 0) {
+            str_buf = str_buf ch
+          }
+        } else {
+          if (ch == "\"") {
+            in_s = 1
+            str_buf = ""
+          } else if (ch == "{") {
+            d++
+            if (d == 1) { expect_key = 1; after_colon = 0; cur_key = ""; val_buf = "" }
+          } else if (ch == "}") {
+            if (d == 1 && ad == 0 && after_colon) finish_bare()
+            d--
+          } else if (ch == "[") {
+            ad++
+          } else if (ch == "]") {
+            ad--
+          } else if (d == 1 && ad == 0) {
+            if (ch == ":") {
+              after_colon = 1
+              val_buf = ""
+            } else if (ch == ",") {
+              if (after_colon) finish_bare()
+              expect_key = 1
+              after_colon = 0
+              cur_key = ""
+              val_buf = ""
+            } else if (after_colon && ch !~ /[ \t\r\n]/) {
+              val_buf = val_buf ch
+            }
+          }
+        }
+      }
+      if (is_draft || tag_val !~ /^v2\./) return ""
+      asset = "\"of-v2-" tag_val "-" target ".tar.gz\""
+      if (index(obj, asset) == 0 || index(obj, "\"SHA256SUMS\"") == 0) return ""
+      return tag_val
+    }
+    BEGIN { in_str = 0; esc = 0; depth = 0; obj = ""; found = "" }
+    {
+      line = $0 "\n"
+      for (i = 1; i <= length(line); i++) {
+        if (found != "") next
+        ch = substr(line, i, 1)
+        if (in_str) {
+          if (depth >= 1) obj = obj ch
+          if (esc) {
+            esc = 0
+          } else if (ch == "\\") {
+            esc = 1
+          } else if (ch == "\"") {
+            in_str = 0
+          }
+        } else {
+          if (ch == "\"") {
+            in_str = 1
+            if (depth >= 1) obj = obj ch
+          } else if (ch == "{") {
+            depth++
+            if (depth == 1) obj = "{"
+            else obj = obj "{"
+          } else if (ch == "}") {
+            if (depth >= 1) obj = obj "}"
+            depth--
+            if (depth == 0 && obj != "") {
+              found = check_obj(obj)
+              obj = ""
+              if (found != "") {
+                print found
+                exit 0
+              }
+            }
+          } else if (depth >= 1) {
+            obj = obj ch
+          }
+        }
+      }
+    }
+  '
+}
+
 if [ "$VERSION" = "latest" ]; then
-  RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest") || {
-    echo "install-v2: failed to query latest release metadata from ${REPO}" >&2
-    exit 1
-  }
-  VERSION=$(printf '%s\n' "$RELEASE_JSON" \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-  if [ -z "$VERSION" ]; then
-    echo "install-v2: could not resolve latest release tag from ${REPO}" >&2
-    exit 1
+  LATEST_JSON=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null || true)
+  RESOLVED=""
+  if [ -n "$LATEST_JSON" ]; then
+    RESOLVED=$(printf '%s\n' "$LATEST_JSON" | select_v2_release "$TARGET")
   fi
-  EXPECTED_ASSET="of-v2-${VERSION}-${TARGET}.tar.gz"
-  if ! printf '%s\n' "$RELEASE_JSON" | grep -Fq "\"${EXPECTED_ASSET}\""; then
-    echo "install-v2: latest release '${VERSION}' of ${REPO} does not publish v2 asset '${EXPECTED_ASSET}'." >&2
+  if [ -z "$RESOLVED" ]; then
+    RELEASES_JSON=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=20") || {
+      echo "install-v2: failed to query release metadata from ${REPO}" >&2
+      exit 1
+    }
+    RESOLVED=$(printf '%s\n' "$RELEASES_JSON" | select_v2_release "$TARGET")
+  fi
+  if [ -z "$RESOLVED" ]; then
+    echo "install-v2: could not find a published v2 release of ${REPO} with asset 'of-v2-<version>-${TARGET}.tar.gz' and SHA256SUMS." >&2
     echo "install-v2: pass an explicit v2 release tag (for example: OF_VERSION=v2.0.0) or inspect https://github.com/${REPO}/releases" >&2
     exit 1
   fi
+  VERSION="$RESOLVED"
 fi
 
 # Resolve destination and bin directories to absolute paths before creating symlinks.

@@ -124,10 +124,34 @@ fn atomic_write_mode(path: &Path, content: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RollbackOutcome {
+    RolledBack,
+    SkippedSuperseded { changed_paths: Vec<String> },
+}
+
+fn file_state_digest(path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(Some(sha256_file_hex(path)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow!("inspecting {}: {e}", path.display())),
+    }
+}
+
+fn lifecycle_gen_path(state_dir: &Path, project: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let canon = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let mut h = Sha256::new();
+    h.update(canon.to_string_lossy().as_bytes());
+    let digest = hex::encode(h.finalize());
+    state_dir.join(format!("lifecycle-gen-{}.txt", &digest[..16]))
+}
+
 /// Snapshot/rollback helper so multi-file lifecycle applies never leave partial state.
 struct FileTransaction {
     backups: Vec<(PathBuf, Option<(Vec<u8>, u32)>)>,
     recorded: BTreeSet<PathBuf>,
+    committed_digests: Vec<(PathBuf, Option<String>)>,
 }
 
 impl FileTransaction {
@@ -135,6 +159,7 @@ impl FileTransaction {
         Self {
             backups: Vec::new(),
             recorded: BTreeSet::new(),
+            committed_digests: Vec::new(),
         }
     }
 
@@ -158,6 +183,24 @@ impl FileTransaction {
         atomic_write_mode(path, content, mode)
     }
 
+    fn capture_committed_state(&mut self, extra_watch_paths: &[&Path]) -> Result<()> {
+        self.committed_digests.clear();
+        let mut seen = BTreeSet::new();
+        for (path, _) in &self.backups {
+            if seen.insert(path.clone()) {
+                self.committed_digests
+                    .push((path.clone(), file_state_digest(path)?));
+            }
+        }
+        for &path in extra_watch_paths {
+            let p = path.to_path_buf();
+            if seen.insert(p.clone()) {
+                self.committed_digests.push((p, file_state_digest(path)?));
+            }
+        }
+        Ok(())
+    }
+
     fn rollback(&self) {
         for (path, prev) in self.backups.iter().rev() {
             match prev {
@@ -169,6 +212,26 @@ impl FileTransaction {
                 }
             }
         }
+    }
+
+    /// Roll back owned files ONLY while holding `LifecycleLock` and ONLY if every tracked
+    /// file and project revision anchor still matches the state committed by this apply.
+    fn rollback_if_unchanged(&self, _lock: &LifecycleLock) -> Result<RollbackOutcome> {
+        if self.committed_digests.is_empty() {
+            bail!("cannot verify rollback safety: committed state digest was not captured");
+        }
+        let mut changed_paths = Vec::new();
+        for (path, expected) in &self.committed_digests {
+            let current = file_state_digest(path)?;
+            if &current != expected {
+                changed_paths.push(path.display().to_string());
+            }
+        }
+        if !changed_paths.is_empty() {
+            return Ok(RollbackOutcome::SkippedSuperseded { changed_paths });
+        }
+        self.rollback();
+        Ok(RollbackOutcome::RolledBack)
     }
 }
 
@@ -1723,7 +1786,10 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
     if opts.apply && opts.mode != LifecycleMode::Resume {
         let mut file_tx = FileTransaction::new();
         let lock_path = project.join("Benchfile.lock");
-        file_tx.snapshot(&lock_path)?;
+        let org_path = project.join("config").join("organization.lua");
+        if publish_holder {
+            file_tx.snapshot(&lock_path)?;
+        }
 
         let apply_res: Result<()> = (|| {
             // 1. Transfer & verify session history BEFORE changing registry/profiles on cross-seat carry.
@@ -1793,6 +1859,20 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
             file_tx.rollback();
             return Err(err);
         }
+        // Advance the per-project apply generation token and capture post-apply file digests
+        // while `apply_guard` is still held so a later launch failure cannot roll back over
+        // an intervening apply.
+        let gen_path = lifecycle_gen_path(&state_dir, &project);
+        let gen_token = uuid::Uuid::now_v7().to_string();
+        let mut watch_paths = vec![lock_path, org_path];
+        if atomic_write_mode(&gen_path, gen_token.as_bytes(), 0o600).is_ok() {
+            watch_paths.push(gen_path);
+        }
+        let watch_refs: Vec<&Path> = watch_paths.iter().map(|p| p.as_path()).collect();
+        if let Err(err) = file_tx.capture_committed_state(&watch_refs) {
+            file_tx.rollback();
+            return Err(err);
+        }
         tx = Some(file_tx);
     }
 
@@ -1836,11 +1916,41 @@ pub fn run_lifecycle(opts: LifecycleOpts) -> Result<Value> {
                 };
                 if let Some(err) = launch_err {
                     if let Some(ref file_tx) = tx {
-                        let _rb_lock = LifecycleLock::acquire(&project).ok();
-                        file_tx.rollback();
-                        return Err(err.context(
-                            "harness launch failed; rolled back applied holder/config changes",
-                        ));
+                        match LifecycleLock::acquire(&project) {
+                            Ok(rb_lock) => match file_tx.rollback_if_unchanged(&rb_lock) {
+                                Ok(RollbackOutcome::RolledBack) => {
+                                    return Err(err.context(
+                                        "harness launch failed; rolled back applied holder/config changes",
+                                    ));
+                                }
+                                Ok(RollbackOutcome::SkippedSuperseded { changed_paths }) => {
+                                    eprintln!(
+                                        "of-lifecycle: skipping rollback after launch failure because a newer apply superseded: {}",
+                                        changed_paths.join(", ")
+                                    );
+                                    return Err(err.context(format!(
+                                        "harness launch failed; rollback skipped because a newer apply superseded {}",
+                                        changed_paths.join(", ")
+                                    )));
+                                }
+                                Err(rb_err) => {
+                                    eprintln!(
+                                        "of-lifecycle: aborting rollback after launch failure: {rb_err}"
+                                    );
+                                    return Err(err.context(format!(
+                                        "harness launch failed; rollback aborted ({rb_err})"
+                                    )));
+                                }
+                            },
+                            Err(lock_err) => {
+                                eprintln!(
+                                    "of-lifecycle: aborting rollback after launch failure because lifecycle lock could not be acquired: {lock_err}"
+                                );
+                                return Err(err.context(format!(
+                                    "harness launch failed; rollback aborted because lifecycle lock could not be acquired ({lock_err})"
+                                )));
+                            }
+                        }
                     }
                     return Err(err);
                 }
@@ -2283,6 +2393,237 @@ return M
             .unwrap_err()
             .to_string()
             .contains("cannot verify whether existing holder"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+
+    #[test]
+    fn failed_launch_does_not_rollback_over_newer_apply_or_held_lock() {
+        let tmp = std::env::temp_dir().join(format!("of-lc-race-{}", uuid::Uuid::now_v7()));
+        let pkg_dir = tmp.join("pkgs").join("demo-lc");
+        fs::create_dir_all(pkg_dir.join("lib")).unwrap();
+        fs::create_dir_all(tmp.join("config")).unwrap();
+        let profile_out = tmp.join("profile.toml");
+        let ready_flag = tmp.join("a-ready");
+        let proceed_flag = tmp.join("a-proceed");
+        let lock_ready = tmp.join("lock-ready");
+        let lock_proceed = tmp.join("lock-proceed");
+
+        fs::write(
+            pkg_dir.join("Benchfile.spec"),
+            r#"
+package {
+  name = "demo-lc",
+  version = "1.0.0",
+  main = "main.lua",
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("main.lua"),
+            r#"
+config "config/organization.lua" { required = true }
+module "lifecycle_carry" { on = command "lifecycle_carry", run = "lib.lc:plan_carry" }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("lib").join("lc.lua"),
+            format!(
+                r#"
+local M = {{}}
+function M.plan_carry(ctx)
+  local ses = ctx.session or "ses-default"
+  local argv = {{ "/bin/sh", "-c", "exit 0" }}
+  if ses == "ses-stale-A" then
+    argv = {{ "/bin/sh", "-c", "touch '{ready}'; while [ ! -f '{proceed}' ]; do sleep 0.02; done; exit 42" }}
+  elseif ses == "ses-locked-C" then
+    argv = {{ "/bin/sh", "-c", "touch '{lready}'; while [ ! -f '{lproceed}' ]; do sleep 0.02; done; exit 43" }}
+  elseif ses == "ses-clean-fail" then
+    argv = {{ "/bin/sh", "-c", "exit 44" }}
+  end
+  return {{
+    ok = true,
+    mode = "carry",
+    position = ctx.position,
+    runtime = "worker",
+    session = ses,
+    cwd = ctx.project_dir,
+    launch_argv = argv,
+    launch_shell = "demo",
+    profile_writes = {{ {{ path = {prof:?}, mode = 384, content = "session = '" .. ses .. "'\n" }} }},
+    updated_holder = {{ kind = "agent", runtime = "worker", session = ses }},
+    updated_org_lua = "return {{\n  organization = \"acme\",\n  positions = {{\n    {{ name = \"acme_ops\", status = \"active\", holder = {{ kind = \"agent\", runtime = \"worker\", session = \"" .. ses .. "\" }} }},\n  }},\n}}\n",
+  }}
+end
+return M
+"#,
+                prof = profile_out.display().to_string(),
+                ready = ready_flag.display().to_string(),
+                proceed = proceed_flag.display().to_string(),
+                lready = lock_ready.display().to_string(),
+                lproceed = lock_proceed.display().to_string(),
+            ),
+        )
+        .unwrap();
+
+        let orig_org = "return {\n  organization = \"acme\",\n  positions = {\n    { name = \"acme_ops\", status = \"active\", holder = { kind = \"agent\", runtime = \"worker\", session = \"ses-orig-0\" } },\n  },\n}\n";
+        fs::write(tmp.join("config/organization.lua"), orig_org).unwrap();
+        fs::write(
+            tmp.join("Benchfile"),
+            format!("package \"demo-lc\" {{ path = \"{}\" }}\n", pkg_dir.display()),
+        )
+        .unwrap();
+        of_bench::install_or_validate(&tmp, true).unwrap();
+
+        let state_dir = tmp.join("state");
+
+        // 1. Intervening newer apply B commits while A is launching; A then fails launch.
+        //    A MUST skip rollback and preserve B's organization.lua, Benchfile.lock, and profile.
+        let project_a = tmp.clone();
+        let state_a = state_dir.clone();
+        let handle_a = std::thread::spawn(move || {
+            run_lifecycle(LifecycleOpts {
+                mode: LifecycleMode::Carry,
+                project: project_a,
+                position: "acme_ops".into(),
+                runtime: Some("worker".into()),
+                session: Some("ses-stale-A".into()),
+                account: None,
+                cwd: None,
+                pane: None,
+                model: None,
+                terminal: None,
+                terminal_bin: None,
+                state_dir: Some(state_a),
+                apply: true,
+                exec: true,
+                force: false,
+                json_out: true,
+            })
+        });
+
+        for _ in 0..250 {
+            if ready_flag.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready_flag.exists(), "launch A should have started after releasing apply lock");
+
+        let res_b = run_lifecycle(LifecycleOpts {
+            mode: LifecycleMode::Carry,
+            project: tmp.clone(),
+            position: "acme_ops".into(),
+            runtime: Some("worker".into()),
+            session: Some("ses-newer-B".into()),
+            account: None,
+            cwd: None,
+            pane: None,
+            model: None,
+            terminal: None,
+            terminal_bin: None,
+            state_dir: Some(state_dir.clone()),
+            apply: true,
+            exec: true,
+            force: false,
+            json_out: true,
+        })
+        .expect("intervening apply B must succeed");
+        assert_eq!(res_b["ok"], true);
+        let lock_after_b = fs::read_to_string(tmp.join("Benchfile.lock")).unwrap();
+        let org_after_b = fs::read_to_string(tmp.join("config/organization.lua")).unwrap();
+        assert!(org_after_b.contains("ses-newer-B"));
+
+        fs::write(&proceed_flag, b"go").unwrap();
+        let err_a = handle_a.join().unwrap().expect_err("launch A must fail");
+        let err_a_msg = format!("{err_a:#}");
+        assert!(
+            err_a_msg.contains("rollback skipped") && err_a_msg.contains("superseded"),
+            "expected rollback-skipped error, got: {err_a_msg}"
+        );
+        assert_eq!(fs::read_to_string(tmp.join("config/organization.lua")).unwrap(), org_after_b);
+        assert_eq!(fs::read_to_string(tmp.join("Benchfile.lock")).unwrap(), lock_after_b);
+        assert_eq!(fs::read_to_string(&profile_out).unwrap(), "session = 'ses-newer-B'\n");
+
+        // 2. When another holder keeps LifecycleLock active, failed launch C MUST abort rollback
+        //    strictly rather than rolling back unlocked.
+        let project_c = tmp.clone();
+        let state_c = state_dir.clone();
+        let handle_c = std::thread::spawn(move || {
+            run_lifecycle(LifecycleOpts {
+                mode: LifecycleMode::Carry,
+                project: project_c,
+                position: "acme_ops".into(),
+                runtime: Some("worker".into()),
+                session: Some("ses-locked-C".into()),
+                account: None,
+                cwd: None,
+                pane: None,
+                model: None,
+                terminal: None,
+                terminal_bin: None,
+                state_dir: Some(state_c),
+                apply: true,
+                exec: true,
+                force: false,
+                json_out: true,
+            })
+        });
+
+        for _ in 0..250 {
+            if lock_ready.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(lock_ready.exists(), "launch C should have started after releasing apply lock");
+
+        let held_lock = LifecycleLock::acquire(&tmp).expect("test acquires competing lifecycle lock");
+        fs::write(&lock_proceed, b"go").unwrap();
+        let err_c = handle_c.join().unwrap().expect_err("launch C must fail");
+        drop(held_lock);
+        let err_c_msg = format!("{err_c:#}");
+        assert!(
+            err_c_msg.contains("rollback aborted") && err_c_msg.contains("lifecycle lock"),
+            "expected lock-aborted rollback error, got: {err_c_msg}"
+        );
+        assert!(
+            fs::read_to_string(tmp.join("config/organization.lua"))
+                .unwrap()
+                .contains("ses-locked-C"),
+            "unlocked rollback must not have reverted files while lock was held"
+        );
+
+        // 3. With no intervening apply and no competing lock, failed launch D rolls back cleanly.
+        let org_before_d = fs::read_to_string(tmp.join("config/organization.lua")).unwrap();
+        let lock_before_d = fs::read_to_string(tmp.join("Benchfile.lock")).unwrap();
+        let prof_before_d = fs::read_to_string(&profile_out).unwrap();
+        let err_d = run_lifecycle(LifecycleOpts {
+            mode: LifecycleMode::Carry,
+            project: tmp.clone(),
+            position: "acme_ops".into(),
+            runtime: Some("worker".into()),
+            session: Some("ses-clean-fail".into()),
+            account: None,
+            cwd: None,
+            pane: None,
+            model: None,
+            terminal: None,
+            terminal_bin: None,
+            state_dir: Some(state_dir),
+            apply: true,
+            exec: true,
+            force: false,
+            json_out: true,
+        })
+        .expect_err("launch D must fail");
+        assert!(format!("{err_d:#}").contains("rolled back"));
+        assert_eq!(fs::read_to_string(tmp.join("config/organization.lua")).unwrap(), org_before_d);
+        assert_eq!(fs::read_to_string(tmp.join("Benchfile.lock")).unwrap(), lock_before_d);
+        assert_eq!(fs::read_to_string(&profile_out).unwrap(), prof_before_d);
 
         let _ = fs::remove_dir_all(&tmp);
     }
