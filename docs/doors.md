@@ -47,7 +47,7 @@ systemctl --user kill -s HUP --kill-whom=main of-supervisor.service
 
 The process reads `Benchfile.lock` and the active grants again, evaluates the same verified package as at start, and gives each open door its new lists. The log has one line per door: its name, how many identities it serves, and how many were added, removed or given another profile.
 
-**What a reload changes:** which identities each open door has, and which of the door's profiles each of them gets. A new identity gets its token and client files; the token of an identity that has one stays the same. HTTP proxies read their profiles' credentials again.
+**What a reload changes:** which identities each open door has, and which of the door's profiles each of them gets. A new identity gets its token and client files; the token of an identity that has one stays the same. An identity that is on no list any more loses its files (`.token`, `.url`, `.kubeconfig`), so if it comes back it gets a new token. HTTP proxies read their profiles' credentials again.
 
 **What needs a restart:**
 - anything else about a door: its bind address or socket, upstream, CA, headers, method and path policy, a profile's tools, hosts or scope, a new or removed profile. Such a door stays exactly as it is, its old lists included, and the log names it. Remove an identity in a change of its own, not together with such an edit;
@@ -57,9 +57,14 @@ The process reads `Benchfile.lock` and the active grants again, evaluates the sa
 **When something is wrong, the old lists stay:**
 - the lock cannot be read, a package does not match it, a grant fails its check or the manifest is invalid: nothing changes, and one line says so;
 - a profile's credential cannot be loaded: that profile keeps the identities it had, except those the manifest no longer names, and takes no new ones;
+- a door or a profile was left as it is: the files of everybody it still serves stay;
 - a token door's list runs empty: nobody is let in, now and at the next start. If the list is taken out of the door altogether, the reload lets nobody in either, but the next start opens the door to everybody.
 
 **A removed identity** is refused on every new connection and every new request. What it already has goes on until it ends: an open HTTP proxy connection, a running event stream or remote command, and a short-lived token that a token door handed out, until that token expires. Restart the process, and revoke the token at its issuer, when access must end at once.
+
+**Files of removed identities** go at every start and every reload that could read the lock and the active grants. A door removes only what it wrote itself: a file of these three kinds with a door token in it, in the folder it hands its files out in. The folder of a door that is no longer declared is not looked at; remove it by hand.
+
+**Two organizations on one machine, under one user,** share `~/.local/state/of` and with it the folder of every door that has the same name in both, and the files there count as old for the organization that does not name them. Start each `of-rs up` with a state folder of its own (`--state-dir`), or give such doors folders of their own (`emit_tokens_dir`, `emit_client_configs_dir`).
 
 `SIGHUP` used to end the process, and no longer does, also when the terminal it runs in is closed. Stop it with Ctrl-C or `SIGTERM`.
 

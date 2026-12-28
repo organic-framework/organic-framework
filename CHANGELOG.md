@@ -18,6 +18,7 @@ Every notable change to Organic Framework, newest first. The format follows [Kee
 
 ### Fixed
 
+- A door removes the token and client files of an identity that lost its access, at every start and reload. They used to stay behind: refused by the door, but the same token worked again when the identity came back. **Who comes back now gets a new token, also after a grant ran out and was renewed: start their session again.** Two organizations that share a machine and a user need separate state folders ([`docs/doors.md`](docs/doors.md)).
 - A command too long for the guard to check is refused with what to do instead (save the script to a file, run it by its path). It used to answer with a Lua traceback about an instruction limit. What is refused stays the same.
 - `serde_json` 1.0.157, for RUSTSEC-2026-0649, -0650 and -0659, and replacements for four versions withdrawn from crates.io. The compiler is fixed in `of-host-rs/rust-toolchain.toml`, so a release no longer takes whatever `stable` is that day.
 - **A token door whose list of positions is empty lets nobody in.** It used to serve everybody (`default`), so a door opened to all when the last grant behind its list ran out. The same holds for a default profile, and for `require_grant` without a list. A door that declares no list still serves everybody. Update the host (`of-rs`) before the package `of-access`: an older host refuses the doors of a manifest with an empty list.
