@@ -1,0 +1,5 @@
+# The one place that names the compiler. rustup follows it in this folder, over any default toolchain.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
