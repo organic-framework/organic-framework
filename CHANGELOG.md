@@ -14,6 +14,7 @@ Every notable change to Organic Framework, newest first. The format follows [Kee
 ### Added
 
 - `of send --alarm`, for the alerts of a service (`OF_AUTOMATION=1`): the relay types it into a session that is working at once, where other messages wait up to 5 minutes for a pause. `--urgent` still changes nothing, and now says so.
+- `of-rs up` takes changed identity lists of its doors on `SIGHUP`, without a restart and without closing an open connection: adding an agent does not interrupt the others. The generated systemd unit has an `ExecReload` for it. What a reload does not change is in [`docs/doors.md`](docs/doors.md). In a terminal, closing the window no longer ends `of-rs up`; stop it with Ctrl-C.
 
 ### Fixed
 

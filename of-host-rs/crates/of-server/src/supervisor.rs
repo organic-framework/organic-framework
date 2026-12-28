@@ -251,6 +251,10 @@ pub async fn run_org_supervisor(
     bind: SocketAddr,
     hook_socket: Option<PathBuf>,
 ) -> Result<()> {
+    // First of all: without a handler this signal ends the process.
+    #[cfg(unix)]
+    let hangups = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .context("installing the reload signal handler")?;
     let stores = Arc::new(StoreDir::new(&state_dir)?);
     let _ = stores.conn_for_org(&org)?; // Initialize SQLite WAL & schema once at startup
     let lock = read_lock(&project)
@@ -260,7 +264,12 @@ pub async fn run_org_supervisor(
     let (auth_token, token_path) = load_or_create_token(&state_dir, &org)?;
     eprintln!("of-supervisor: org={org} bind={bind} token={}", token_path.display());
 
-    let active_doors = crate::doors::start_declared_doors(&project, &org, &state_dir, &lock, Arc::clone(&stores)).await;
+    let (active_doors, doors) =
+        crate::doors::start_declared_doors(&project, &org, &state_dir, &lock, Arc::clone(&stores)).await;
+    #[cfg(unix)]
+    tokio::spawn(crate::doors::reload_on_hangup(hangups, doors));
+    #[cfg(not(unix))]
+    drop(doors);
     let webapps = crate::studio::discover_webapps(&project, &lock);
     for w in &webapps {
         eprintln!(

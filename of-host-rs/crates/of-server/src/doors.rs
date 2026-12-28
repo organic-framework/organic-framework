@@ -17,18 +17,18 @@ use anyhow::{anyhow, Context, Result};
 use axum::extract::{Path as AxumPath, State};
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
 use base64::Engine;
-use of_lua_core::{collect_verified_lib_sources, eval_call, find_command, grants::load_active_grants};
+use of_lua_core::{collect_verified_lib_sources, eval_call, find_command, grants::load_active_grants, read_lock};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -233,7 +233,7 @@ where
     deserializer.deserialize_option(StringOrVec)
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct McpDoorSpec {
     pub name: String,
     pub bind: String,
@@ -255,7 +255,7 @@ pub struct McpDoorSpec {
     pub profiles: Vec<McpProfileSpec>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct McpProfileSpec {
     pub name: String,
     #[serde(default)]
@@ -266,7 +266,7 @@ pub struct McpProfileSpec {
     pub deny_tools: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct ExecDoorSpec {
     pub name: String,
     #[serde(default)]
@@ -275,7 +275,7 @@ pub struct ExecDoorSpec {
     pub profiles: Vec<ExecProfileSpec>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct ExecProfileSpec {
     pub name: String,
     pub identity_file: String,
@@ -293,7 +293,7 @@ fn default_exec_timeout() -> u64 {
     60
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct HttpProxySpec {
     pub name: String,
     pub bind: String,
@@ -321,7 +321,7 @@ pub struct HttpProxySpec {
     pub profiles: Vec<ProxyProfileSpec>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct ProxyProfileSpec {
     pub name: String,
     #[serde(default)]
@@ -358,7 +358,7 @@ pub struct TokenDoorProfile {
     pub default: bool,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct TokenDoorSpec {
     pub name: String,
     pub kind: String,
@@ -423,6 +423,98 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
+
+/// A value a reload replaces as a whole. A reader takes the current one and keeps it for as long as
+/// it needs; the lock is held only to clone or swap the `Arc`, never across an await.
+struct Live<T>(RwLock<Arc<T>>);
+
+impl<T> Live<T> {
+    fn new(value: T) -> Self {
+        Live(RwLock::new(Arc::new(value)))
+    }
+
+    fn now(&self) -> Arc<T> {
+        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn set(&self, value: T) {
+        let next = Arc::new(value);
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = next;
+    }
+}
+
+/// Whoever a door token stands for.
+trait Bound {
+    fn identity(&self) -> &str;
+}
+
+impl Bound for BoundIdentity {
+    fn identity(&self) -> &str {
+        &self.identity
+    }
+}
+
+impl Bound for BoundMcpIdentity {
+    fn identity(&self) -> &str {
+        &self.identity
+    }
+}
+
+impl Bound for BoundExecIdentity {
+    fn identity(&self) -> &str {
+        &self.identity
+    }
+}
+
+/// Token doors bind the bare identity.
+impl Bound for String {
+    fn identity(&self) -> &str {
+        self
+    }
+}
+
+/// The token each identity of a running door already has; empty at start.
+fn tokens_in_use<B: Bound>(bindings: &[(String, B)]) -> HashMap<String, String> {
+    bindings
+        .iter()
+        .map(|(tok, bound)| (bound.identity().to_string(), tok.clone()))
+        .collect()
+}
+
+/// The door token of `id`: the one in use if there is one, else the one kept in `emit_dir`, else a new one.
+fn door_token(emit_dir: Option<&Path>, id: &str, in_use: &HashMap<String, String>) -> Result<String> {
+    let path = emit_dir.map(|dir| dir.join(format!("{id}.token")));
+    match (in_use.get(id), path) {
+        (Some(tok), path) => {
+            if let Some(p) = path {
+                if read_stable_token(&p).is_none() {
+                    write_stable_token(&p, tok)?;
+                }
+            }
+            Ok(tok.clone())
+        }
+        (None, Some(p)) => load_or_create_stable_token(&p),
+        (None, None) => random_door_token(),
+    }
+}
+
+/// Create the folder a door hands its tokens out in (`0o700`).
+fn prepare_emit_dir(configured: Option<&str>) -> Result<Option<PathBuf>> {
+    let Some(dir) = configured.map(expand_home) else {
+        return Ok(None);
+    };
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(Some(dir))
+}
+
+type ProxyBindings = Vec<(String, BoundIdentity)>;
+type McpBindings = Vec<(String, BoundMcpIdentity)>;
+type ExecBindings = Vec<(String, BoundExecIdentity)>;
 
 #[derive(Clone)]
 struct DynamicTokenSource {
@@ -1214,7 +1306,7 @@ async fn handle_http_proxy_conn<S>(
     door_name: String,
     org: String,
     stores: Arc<StoreDir>,
-    bindings: Arc<Vec<(String, BoundIdentity)>>,
+    live_bindings: Arc<Live<ProxyBindings>>,
     policy: Arc<ProxyPolicy>,
     tls: TlsConnector,
     upstream_addr: String,
@@ -1239,6 +1331,8 @@ async fn handle_http_proxy_conn<S>(
         }
     };
 
+    // Taken once the request is here, not when the connection opened: a reload may lie in between.
+    let bindings = live_bindings.now();
     // First pass validates caller token + method/path policy
     let (mut rewritten, bound, method, target) =
         match rewrite_http1_head_with_policy(&buf[..head_end], &bindings, &upstream_host_hdr, &policy, None) {
@@ -1458,7 +1552,168 @@ fn resolve_upstream_port(spec_port: Option<u16>, helper_port: Option<u16>) -> Re
     Ok(default_https_port())
 }
 
-async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir>) -> Result<String> {
+impl HttpProxySpec {
+    /// Everything a reload may not change: the spec without who may use it and with which profile.
+    fn without_identities(&self) -> Self {
+        let mut fixed = self.clone();
+        for prof in &mut fixed.profiles {
+            prof.identities.clear();
+            prof.default = false; // it only adds the identity "default"
+        }
+        fixed.profiles.sort_by(|a, b| a.name.cmp(&b.name));
+        fixed
+    }
+}
+
+/// What a profile's credential says about the upstream. A door connects with what it read at start.
+#[derive(PartialEq)]
+struct UpstreamFacts {
+    ca_pem: Option<Vec<u8>>,
+    host: Option<String>,
+    port: Option<u16>,
+}
+
+struct LoadedProxyProfile {
+    auth_header_prefix: String,
+    cred: LoadedClientCred,
+}
+
+impl LoadedProxyProfile {
+    /// Host and port count only where the spec leaves them to the credential.
+    fn upstream_facts(&self, spec: &HttpProxySpec) -> UpstreamFacts {
+        UpstreamFacts {
+            ca_pem: self.cred.ca_pem.clone(),
+            host: self.cred.upstream_host.clone().filter(|_| spec.upstream_host.trim().is_empty()),
+            port: self.cred.upstream_port.filter(|_| !spec.upstream_port.is_some_and(|p| p > 0)),
+        }
+    }
+}
+
+/// One entry per profile of the spec, in its order; `None` where the credential could not be loaded.
+fn load_proxy_profiles(spec: &HttpProxySpec) -> Vec<Option<LoadedProxyProfile>> {
+    let mut loaded = Vec::with_capacity(spec.profiles.len());
+    for prof in &spec.profiles {
+        let prefix = prof
+            .auth_header_prefix
+            .clone()
+            .or_else(|| spec.auth_header_prefix.clone())
+            .unwrap_or_else(|| "Bearer ".to_string());
+        let cred = validate_header_value("auth_header_prefix", &prefix)
+            .and_then(|_| load_profile_cred(prof, spec.use_system_roots));
+        loaded.push(match cred {
+            Ok(cred) => Some(LoadedProxyProfile {
+                auth_header_prefix: prefix,
+                cred,
+            }),
+            Err(e) => {
+                eprintln!("of-doors: skipping proxy profile {}/{}: {e}", spec.name, prof.name);
+                None
+            }
+        });
+    }
+    loaded
+}
+
+/// Bind every identity of the spec and write its token and client config. `running` is what the door
+/// serves now (empty at start): its tokens stay, and a profile whose credential did not load keeps
+/// the identities it had, as far as the spec still names them.
+fn bind_proxy_identities(
+    spec: &HttpProxySpec,
+    loaded: &[Option<LoadedProxyProfile>],
+    running: &[(String, BoundIdentity)],
+) -> Result<ProxyBindings> {
+    let config_host_port = if spec.bind.starts_with("unix:") {
+        "127.0.0.1:18320"
+    } else {
+        spec.bind.as_str()
+    };
+    let ctx_name = spec.context_name.as_deref().unwrap_or(&spec.name);
+    let emit_dir = prepare_emit_dir(spec.emit_client_configs_dir.as_deref())?;
+    let in_use = tokens_in_use(running);
+
+    let mut bindings: ProxyBindings = Vec::new();
+    for (prof, loaded) in spec.profiles.iter().zip(loaded) {
+        let mut ids = prof.identities.clone();
+        if prof.default && !ids.iter().any(|x| x == "default") {
+            ids.insert(0, "default".to_string());
+        }
+        let Some(loaded) = loaded else {
+            let kept = running
+                .iter()
+                .filter(|(_, b)| b.profile == prof.name && ids.contains(&b.identity));
+            bindings.extend(kept.cloned());
+            continue;
+        };
+        for id in ids {
+            let door_tok = door_token(emit_dir.as_deref(), &id, &in_use)?;
+            if let Some(dir) = &emit_dir {
+                let out_path = dir.join(format!("{id}.kubeconfig"));
+                write_zero_secret_client_config(&out_path, config_host_port, ctx_name, &id, &door_tok)?;
+            }
+            bindings.push((
+                door_tok,
+                BoundIdentity {
+                    identity: id,
+                    profile: prof.name.clone(),
+                    upstream_token: loaded.cred.token.clone(),
+                    auth_header_prefix: loaded.auth_header_prefix.clone(),
+                    extra_headers: loaded.cred.extra_headers.clone(),
+                    dynamic_token: loaded.cred.dynamic_token.clone(),
+                },
+            ));
+        }
+    }
+
+    if let (Some(dir), Some(sym)) = (&emit_dir, &spec.default_symlink_path) {
+        let def_cfg = dir.join("default.kubeconfig");
+        let sym_path = expand_home(sym);
+        let in_place = fs::read_link(&sym_path).is_ok_and(|to| to == def_cfg);
+        if def_cfg.is_file() && !in_place {
+            if let Some(parent) = sym_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if sym_path.is_symlink() || sym_path.is_file() {
+                let _ = fs::remove_file(&sym_path);
+            }
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&def_cfg, &sym_path);
+        }
+    }
+    Ok(bindings)
+}
+
+struct RunningProxy {
+    spec: HttpProxySpec,
+    upstream: HashMap<String, UpstreamFacts>,
+    bindings: Arc<Live<ProxyBindings>>,
+}
+
+impl RunningProxy {
+    fn reload(&self, spec: &HttpProxySpec) -> Result<ListChange> {
+        if self.spec.without_identities() != spec.without_identities() {
+            return Err(needs_restart());
+        }
+        let loaded = load_proxy_profiles(spec);
+        for (prof, loaded) in spec.profiles.iter().zip(&loaded) {
+            let (Some(was), Some(loaded)) = (self.upstream.get(&prof.name), loaded) else {
+                continue;
+            };
+            if *was != loaded.upstream_facts(spec) {
+                return Err(needs_restart());
+            }
+        }
+        let running = self.bindings.now();
+        let next = bind_proxy_identities(spec, &loaded, &running)?;
+        let change = ListChange::between(
+            &placement(&running, |b| b.profile.clone()),
+            &placement(&next, |b| b.profile.clone()),
+        );
+        self.bindings.set(next);
+        Ok(change)
+    }
+}
+
+async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir>) -> Result<RunningProxy> {
     let unix_bind: Option<PathBuf> = spec.bind.strip_prefix("unix:").map(expand_home);
     let tcp_bind: Option<SocketAddr> = if unix_bind.is_none() {
         let addr: SocketAddr = spec
@@ -1472,101 +1727,20 @@ async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir
     } else {
         None
     };
-    let config_host_port = if unix_bind.is_some() {
-        "127.0.0.1:18320".to_string()
-    } else {
-        spec.bind.clone()
-    };
-
-    let mut first_ca: Option<Vec<u8>> = None;
-    let mut helper_upstream_host: Option<String> = None;
-    let mut helper_upstream_port: Option<u16> = None;
-    let mut loaded_profiles = 0usize;
-    let mut bindings: Vec<(String, BoundIdentity)> = Vec::new();
-    let emit_dir = spec.emit_client_configs_dir.as_deref().map(expand_home);
-    if let Some(dir) = &emit_dir {
-        fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    let ctx_name = spec.context_name.clone().unwrap_or_else(|| spec.name.clone());
-
-    for prof in &spec.profiles {
-        let prefix = prof
-            .auth_header_prefix
-            .clone()
-            .or_else(|| spec.auth_header_prefix.clone())
-            .unwrap_or_else(|| "Bearer ".to_string());
-        if let Err(e) = validate_header_value("auth_header_prefix", &prefix) {
-            eprintln!("of-doors: skipping proxy profile {}/{}: {e}", spec.name, prof.name);
-            continue;
-        }
-        let cred = match load_profile_cred(prof, spec.use_system_roots) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("of-doors: skipping proxy profile {}/{}: {e}", spec.name, prof.name);
-                continue;
-            }
-        };
-        loaded_profiles += 1;
-        if first_ca.is_none() {
-            first_ca = cred.ca_pem;
-        }
-        if helper_upstream_host.is_none() {
-            helper_upstream_host = cred.upstream_host;
-        }
-        if helper_upstream_port.is_none() {
-            helper_upstream_port = cred.upstream_port;
-        }
-        let mut ids = prof.identities.clone();
-        if prof.default && !ids.iter().any(|x| x == "default") {
-            ids.insert(0, "default".to_string());
-        }
-        for id in ids {
-            let door_tok = if let Some(dir) = &emit_dir {
-                load_or_create_stable_token(&dir.join(format!("{id}.token")))?
-            } else {
-                random_door_token()?
-            };
-            bindings.push((
-                door_tok.clone(),
-                BoundIdentity {
-                    identity: id.clone(),
-                    profile: prof.name.clone(),
-                    upstream_token: cred.token.clone(),
-                    auth_header_prefix: prefix.clone(),
-                    extra_headers: cred.extra_headers.clone(),
-                    dynamic_token: cred.dynamic_token.clone(),
-                },
-            ));
-            if let Some(dir) = &emit_dir {
-                let out_path = dir.join(format!("{id}.kubeconfig"));
-                write_zero_secret_client_config(&out_path, &config_host_port, &ctx_name, &id, &door_tok)?;
-            }
-        }
-    }
-
-    if let (Some(dir), Some(sym)) = (&emit_dir, &spec.default_symlink_path) {
-        let def_cfg = dir.join("default.kubeconfig");
-        if def_cfg.is_file() {
-            let sym_path = expand_home(sym);
-            if let Some(parent) = sym_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if sym_path.is_symlink() || sym_path.is_file() {
-                let _ = fs::remove_file(&sym_path);
-            }
-            #[cfg(unix)]
-            let _ = std::os::unix::fs::symlink(&def_cfg, &sym_path);
-        }
-    }
-
-    if loaded_profiles == 0 {
+    let loaded = load_proxy_profiles(&spec);
+    let bindings = bind_proxy_identities(&spec, &loaded, &[])?;
+    let upstream: HashMap<String, UpstreamFacts> = spec
+        .profiles
+        .iter()
+        .zip(&loaded)
+        .filter_map(|(prof, l)| Some((prof.name.clone(), l.as_ref()?.upstream_facts(&spec))))
+        .collect();
+    if upstream.is_empty() {
         return Err(anyhow!("door {} loaded 0 valid profiles", spec.name));
     }
+    let first_ca = loaded.iter().flatten().find_map(|l| l.cred.ca_pem.clone());
+    let helper_upstream_host = loaded.iter().flatten().find_map(|l| l.cred.upstream_host.clone());
+    let helper_upstream_port = loaded.iter().flatten().find_map(|l| l.cred.upstream_port);
     let tls = if let Some(ca_pem) = first_ca {
         build_tls_connector_from_ca(&ca_pem)?
     } else if spec.use_system_roots {
@@ -1596,13 +1770,18 @@ async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir
         format!("{eff_host}:{eff_port}")
     };
 
-    let bindings_arc = Arc::new(bindings);
+    let count = bindings.len();
+    let live_bindings = Arc::new(Live::new(bindings));
+    let running = RunningProxy {
+        upstream,
+        bindings: Arc::clone(&live_bindings),
+        spec: spec.clone(),
+    };
     let policy_arc = Arc::new(ProxyPolicy {
         allowed_methods: spec.allowed_methods.clone(),
         deny_path_patterns: spec.deny_path_patterns.clone(),
     });
-    let door_name = spec.name.clone();
-    let count = bindings_arc.len();
+    let door_name = spec.name;
 
     if let Some(sock_path) = unix_bind {
         #[cfg(unix)]
@@ -1621,7 +1800,7 @@ async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir
                     let dn = door_name.clone();
                     let org_c = org.clone();
                     let st_c = Arc::clone(&stores);
-                    let b_c = Arc::clone(&bindings_arc);
+                    let b_c = Arc::clone(&live_bindings);
                     let pol_c = Arc::clone(&policy_arc);
                     let tls_c = tls.clone();
                     let ua = upstream_addr.clone();
@@ -1632,7 +1811,7 @@ async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir
                     });
                 }
             });
-            return Ok(spec.name);
+            return Ok(running);
         }
         #[cfg(not(unix))]
         {
@@ -1654,7 +1833,7 @@ async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir
             let dn = door_name.clone();
             let org_c = org.clone();
             let st_c = Arc::clone(&stores);
-            let b_c = Arc::clone(&bindings_arc);
+            let b_c = Arc::clone(&live_bindings);
             let pol_c = Arc::clone(&policy_arc);
             let tls_c = tls.clone();
             let ua = upstream_addr.clone();
@@ -1666,7 +1845,7 @@ async fn start_http_proxy(spec: HttpProxySpec, org: String, stores: Arc<StoreDir
         }
     });
 
-    Ok(spec.name)
+    Ok(running)
 }
 
 struct CachedToken {
@@ -1677,8 +1856,9 @@ struct CachedToken {
 struct TokenDoorRuntime {
     spec: TokenDoorSpec,
     bindings: Vec<(String, String)>,
-    /// Cached upstream tokens isolated per `(door_name, profile_name)`.
-    cache: Mutex<HashMap<(String, String), CachedToken>>,
+    /// Cached upstream tokens isolated per `(door_name, profile_name)`. A reload keeps it: the
+    /// profiles themselves cannot change in one.
+    cache: Arc<Mutex<HashMap<(String, String), CachedToken>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2314,38 +2494,39 @@ async fn run_scoped_remote_stream(
     });
 }
 
-async fn start_doors_socket(
-    sock_path: PathBuf,
-    token_specs: Vec<TokenDoorSpec>,
-    exec_specs: Vec<ExecDoorSpec>,
-    org: String,
-    stores: Arc<StoreDir>,
-) -> Result<Vec<String>> {
-    let listener = bind_private_unix_socket(&sock_path)?;
-    let mut tok_map: HashMap<String, Arc<TokenDoorRuntime>> = HashMap::new();
-    let mut active_names = Vec::new();
-    for s in token_specs {
-        let emit_dir = s.emit_tokens_dir.as_deref().map(expand_home);
-        if let Some(dir) = &emit_dir {
-            fs::create_dir_all(dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            }
-        }
-        let ids: Vec<String> = if !s.profiles.is_empty() {
-            let mut id_set = BTreeSet::new();
-            for prof in s.profiles.values() {
-                for p in &prof.positions {
-                    if p == "*" {
-                        id_set.insert("default".to_string());
-                    } else if !p.is_empty() {
-                        id_set.insert(p.clone());
-                    }
+/// Whom a token door hands a token to; "default" stands for everybody.
+fn token_door_identities(spec: &TokenDoorSpec) -> Vec<String> {
+    if !spec.profiles.is_empty() {
+        let mut id_set = BTreeSet::new();
+        for prof in spec.profiles.values() {
+            for p in &prof.positions {
+                if p == "*" {
+                    id_set.insert("default".to_string());
+                } else if !p.is_empty() {
+                    id_set.insert(p.clone());
                 }
             }
-            if let Some(list) = &s.identities {
+        }
+        if let Some(list) = &spec.identities {
+            for id in list {
+                if id == "*" {
+                    id_set.insert("default".to_string());
+                } else if !id.is_empty() {
+                    id_set.insert(id.clone());
+                }
+            }
+        }
+        if resolve_token_profile(spec, "default").is_some() {
+            id_set.insert("default".to_string());
+        }
+        id_set
+            .into_iter()
+            .filter(|id| resolve_token_profile(spec, id).is_some())
+            .collect()
+    } else {
+        match &spec.identities {
+            Some(list) if !list.is_empty() => {
+                let mut id_set = BTreeSet::new();
                 for id in list {
                     if id == "*" {
                         id_set.insert("default".to_string());
@@ -2353,104 +2534,212 @@ async fn start_doors_socket(
                         id_set.insert(id.clone());
                     }
                 }
+                id_set.into_iter().collect()
             }
-            if resolve_token_profile(&s, "default").is_some() {
-                id_set.insert("default".to_string());
-            }
-            id_set
-                .into_iter()
-                .filter(|id| resolve_token_profile(&s, id).is_some())
-                .collect()
-        } else {
-            match &s.identities {
-                Some(list) if !list.is_empty() => {
-                    let mut id_set = BTreeSet::new();
-                    for id in list {
-                        if id == "*" {
-                            id_set.insert("default".to_string());
-                        } else if !id.is_empty() {
-                            id_set.insert(id.clone());
-                        }
-                    }
-                    id_set.into_iter().collect()
-                }
-                _ => vec!["default".to_string()],
-            }
+            _ => vec!["default".to_string()],
+        }
+    }
+}
+
+impl TokenDoorRuntime {
+    fn placement(&self) -> Placement {
+        placement(&self.bindings, |id| {
+            resolve_token_profile(&self.spec, id).map(|p| p.name).unwrap_or_default()
+        })
+    }
+}
+
+impl TokenDoorSpec {
+    /// Everything a reload may not change: the spec without who may use it and with which profile.
+    fn without_identities(&self) -> Self {
+        let mut fixed = self.clone();
+        fixed.identities = None;
+        for prof in fixed.profiles.values_mut() {
+            prof.positions.clear();
+        }
+        fixed
+    }
+
+    /// A list of this door names everybody, by `"*"` or `"default"`.
+    fn lists_everybody(&self) -> bool {
+        self.identities
+            .iter()
+            .chain(self.profiles.values().map(|p| &p.positions))
+            .flatten()
+            .any(|id| id == "*" || id == "default")
+    }
+}
+
+/// Bind every identity of a token door and write its token. `running` is the door as it serves now.
+fn bind_token_door(spec: &TokenDoorSpec, running: Option<&TokenDoorRuntime>) -> Result<TokenDoorRuntime> {
+    let emit_dir = prepare_emit_dir(spec.emit_tokens_dir.as_deref())?;
+    let in_use = running.map(|rt| tokens_in_use(&rt.bindings)).unwrap_or_default();
+    let mut ids = token_door_identities(spec);
+    // A token door without a list serves everybody. A list that ran empty must not become that.
+    if running.is_some() && !in_use.contains_key("default") && !spec.lists_everybody() {
+        let named = ids.len();
+        ids.retain(|id| id != "default");
+        if ids.len() < named {
+            eprintln!(
+                "of-doors: reload: token:{} has an empty list, which opens it to everybody at the next start; a reload does not open it",
+                spec.name
+            );
+        }
+    }
+    let mut bindings = Vec::new();
+    for id in ids {
+        bindings.push((door_token(emit_dir.as_deref(), &id, &in_use)?, id));
+    }
+    Ok(TokenDoorRuntime {
+        spec: spec.clone(),
+        bindings,
+        cache: running.map(|rt| Arc::clone(&rt.cache)).unwrap_or_default(),
+    })
+}
+
+impl ExecDoorSpec {
+    /// Everything a reload may not change: the spec without who may use it and with which profile.
+    fn without_identities(&self) -> Self {
+        let mut fixed = self.clone();
+        for prof in &mut fixed.profiles {
+            prof.identities.clear();
+        }
+        fixed.profiles.sort_by(|a, b| a.name.cmp(&b.name));
+        fixed
+    }
+}
+
+/// Bind every identity of an exec door and write its token. `running` is what the door serves now
+/// (empty at start): a profile whose key is missing keeps the identities it had, as far as the spec
+/// still names them.
+fn bind_exec_identities(spec: &ExecDoorSpec, running: &[(String, BoundExecIdentity)]) -> Result<ExecBindings> {
+    let emit_dir = prepare_emit_dir(spec.emit_tokens_dir.as_deref())?;
+    let in_use = tokens_in_use(running);
+    let mut bindings: ExecBindings = Vec::new();
+    for prof in &spec.profiles {
+        let key_p = expand_home(&prof.identity_file);
+        if !key_p.is_file() {
+            eprintln!("of-doors: skipping exec profile {}/{}: missing key {}", spec.name, prof.name, key_p.display());
+            let kept = running
+                .iter()
+                .filter(|(_, b)| b.profile.name == prof.name && prof.identities.contains(&b.identity));
+            bindings.extend(kept.cloned());
+            continue;
+        }
+        for id in &prof.identities {
+            bindings.push((
+                door_token(emit_dir.as_deref(), id, &in_use)?,
+                BoundExecIdentity {
+                    identity: id.clone(),
+                    profile: prof.clone(),
+                },
+            ));
+        }
+    }
+    Ok(bindings)
+}
+
+/// The doors behind the doors socket, by name. An exec door nobody may use is not in it.
+#[derive(Default)]
+struct SocketDoors {
+    tokens: BTreeMap<String, Arc<TokenDoorRuntime>>,
+    execs: BTreeMap<String, Arc<ExecBindings>>,
+}
+
+struct RunningSocket {
+    path: PathBuf,
+    /// Every exec door declared at start, also one with nobody in its lists.
+    exec_specs: Vec<ExecDoorSpec>,
+    doors: Arc<Live<SocketDoors>>,
+}
+
+impl RunningSocket {
+    fn reload(&self, path: &Path, token_specs: &[TokenDoorSpec], exec_specs: &[ExecDoorSpec]) {
+        let running = self.doors.now();
+        let mut next = SocketDoors {
+            tokens: running.tokens.clone(),
+            execs: running.execs.clone(),
         };
-        let mut bindings = Vec::new();
-        for id in ids {
-            let dtok = if let Some(dir) = &emit_dir {
-                load_or_create_stable_token(&dir.join(format!("{id}.token")))?
-            } else {
-                random_door_token()?
-            };
-            bindings.push((dtok, id));
-        }
-        active_names.push(format!("token:{}", s.name));
-        tok_map.insert(
-            s.name.clone(),
-            Arc::new(TokenDoorRuntime {
-                spec: s,
-                bindings,
-                cache: Mutex::new(HashMap::new()),
-            }),
-        );
-    }
+        let same_socket = || if self.path == path { Ok(()) } else { Err(needs_restart()) };
 
-    let mut exec_map: HashMap<String, Arc<Vec<(String, BoundExecIdentity)>>> = HashMap::new();
-    for es in exec_specs {
-        let emit_dir = es.emit_tokens_dir.as_deref().map(expand_home);
-        if let Some(dir) = &emit_dir {
-            fs::create_dir_all(dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            }
+        for (name, rt) in &running.tokens {
+            let done = same_socket().and_then(|_| {
+                let spec = only_named(token_specs, name, |s| s.name.as_str())?;
+                if rt.spec.without_identities() != spec.without_identities() {
+                    return Err(needs_restart());
+                }
+                let bound = bind_token_door(spec, Some(rt.as_ref()))?;
+                let change = ListChange::between(&rt.placement(), &bound.placement());
+                next.tokens.insert(name.clone(), Arc::new(bound));
+                Ok(change)
+            });
+            report_reload("token", name, done);
         }
-        let mut bindings = Vec::new();
-        for prof in es.profiles {
-            let key_p = expand_home(&prof.identity_file);
-            if !key_p.is_file() {
-                eprintln!("of-doors: skipping exec profile {}/{}: missing key {}", es.name, prof.name, key_p.display());
-                continue;
-            }
-            for id in &prof.identities {
-                let dtok = if let Some(dir) = &emit_dir {
-                    load_or_create_stable_token(&dir.join(format!("{id}.token")))?
+        for was in &self.exec_specs {
+            let done = same_socket().and_then(|_| {
+                let spec = only_named(exec_specs, &was.name, |s| s.name.as_str())?;
+                if was.without_identities() != spec.without_identities() {
+                    return Err(needs_restart());
+                }
+                let before = running.execs.get(&was.name).cloned().unwrap_or_default();
+                let bound = bind_exec_identities(spec, &before)?;
+                let change = ListChange::between(
+                    &placement(&before, |b| b.profile.name.clone()),
+                    &placement(&bound, |b| b.profile.name.clone()),
+                );
+                if bound.is_empty() {
+                    next.execs.remove(&was.name);
                 } else {
-                    random_door_token()?
-                };
-                bindings.push((
-                    dtok,
-                    BoundExecIdentity {
-                        identity: id.clone(),
-                        profile: prof.clone(),
-                    },
-                ));
-            }
+                    next.execs.insert(was.name.clone(), Arc::new(bound));
+                }
+                Ok(change)
+            });
+            report_reload("exec", &was.name, done);
         }
+        self.doors.set(next);
+    }
+}
+
+async fn start_doors_socket(
+    sock_path: PathBuf,
+    token_specs: Vec<TokenDoorSpec>,
+    exec_specs: Vec<ExecDoorSpec>,
+    org: String,
+    stores: Arc<StoreDir>,
+) -> Result<(Vec<String>, RunningSocket)> {
+    let listener = bind_private_unix_socket(&sock_path)?;
+    let mut doors = SocketDoors::default();
+    let mut active_names = Vec::new();
+    for spec in &token_specs {
+        let bound = bind_token_door(spec, None)?;
+        active_names.push(format!("token:{}", spec.name));
+        doors.tokens.insert(spec.name.clone(), Arc::new(bound));
+    }
+    for spec in &exec_specs {
+        let bindings = bind_exec_identities(spec, &[])?;
         if !bindings.is_empty() {
-            eprintln!("of-doors: exec door '{}' armed ({} identities)", es.name, bindings.len());
-            active_names.push(format!("exec:{}", es.name));
-            exec_map.insert(es.name, Arc::new(bindings));
+            eprintln!("of-doors: exec door '{}' armed ({} identities)", spec.name, bindings.len());
+            active_names.push(format!("exec:{}", spec.name));
+            doors.execs.insert(spec.name.clone(), Arc::new(bindings));
         }
     }
-
-    let doors_map = Arc::new(tok_map);
-    let exec_doors_map = Arc::new(exec_map);
     eprintln!(
         "of-doors: socket {} serving {} door(s): {}",
         sock_path.display(),
         active_names.len(),
         active_names.join(", ")
     );
+    let live_doors = Arc::new(Live::new(doors));
+    let running = RunningSocket {
+        path: sock_path,
+        exec_specs,
+        doors: Arc::clone(&live_doors),
+    };
 
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else { continue };
-            let dm = Arc::clone(&doors_map);
-            let em = Arc::clone(&exec_doors_map);
+            let live_c = Arc::clone(&live_doors);
             let org_c = org.clone();
             let st_c = Arc::clone(&stores);
             tokio::spawn(async move {
@@ -2467,13 +2756,15 @@ async fn start_doors_socket(
                         let _ = w.write_all(out.as_bytes()).await;
                     }
                     Ok(req) => {
+                        // Held to the end of this request: a running stream keeps what it began with.
+                        let doors = live_c.now();
                         let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("token");
                         let door = req.get("door").and_then(|v| v.as_str()).unwrap_or("");
                         if action == "stream" {
                             let dtok = req.get("door_token").and_then(|v| v.as_str()).unwrap_or("");
                             let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("");
                             let cmd_str = req.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                            match em.get(door) {
+                            match doors.execs.get(door) {
                                 None => {
                                     let mut out = json!({ "ok": false, "error": format!("unknown exec door {door:?}") }).to_string();
                                     out.push('\n');
@@ -2499,7 +2790,7 @@ async fn start_doors_socket(
                             let dtok = req.get("door_token").and_then(|v| v.as_str()).unwrap_or("");
                             let target = req.get("target").and_then(|v| v.as_str()).unwrap_or("");
                             let cmd_str = req.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                            match em.get(door) {
+                            match doors.execs.get(door) {
                                 None => json!({ "ok": false, "error": format!("unknown exec door {door:?}") }),
                                 Some(bindings) => match resolve_exec_target(bindings, dtok, target) {
                                     Err(reason) => json!({ "ok": false, "error": reason }),
@@ -2510,7 +2801,7 @@ async fn start_doors_socket(
                             }
                         } else {
                             let dtok = req.get("door_token").and_then(|v| v.as_str()).unwrap_or("");
-                            match dm.get(door) {
+                            match doors.tokens.get(door) {
                                 None => json!({ "ok": false, "error": format!("unknown door {door:?}") }),
                                 Some(rt) => match verify_token_door_caller(&rt.bindings, dtok) {
                                     Err(reason) => json!({ "ok": false, "status": 401, "error": reason }),
@@ -2538,7 +2829,7 @@ async fn start_doors_socket(
         }
     });
 
-    Ok(active_names)
+    Ok((active_names, running))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2581,17 +2872,16 @@ struct McpDoorState {
     oauth_path: Option<PathBuf>,
     oauth: Mutex<Option<OAuthTokenFile>>,
     static_bearer: Option<String>,
-    bindings: Vec<(String, BoundMcpIdentity)>,
+    bindings: Live<McpBindings>,
 }
 
-fn load_or_create_stable_token(path: &Path) -> Result<String> {
-    if let Ok(raw) = fs::read_to_string(path) {
-        let t = raw.trim();
-        if t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(t.to_string());
-        }
-    }
-    let tok = random_door_token()?;
+fn read_stable_token(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let t = raw.trim();
+    (t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())).then(|| t.to_string())
+}
+
+fn write_stable_token(path: &Path, tok: &str) -> Result<()> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, format!("{tok}\n"))?;
     #[cfg(unix)]
@@ -2600,6 +2890,15 @@ fn load_or_create_stable_token(path: &Path) -> Result<String> {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     }
     fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn load_or_create_stable_token(path: &Path) -> Result<String> {
+    if let Some(tok) = read_stable_token(path) {
+        return Ok(tok);
+    }
+    let tok = random_door_token()?;
+    write_stable_token(path, &tok)?;
     Ok(tok)
 }
 
@@ -3264,7 +3563,8 @@ async fn handle_mcp_door_request(
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
 
-    let Some((_, bound)) = state.bindings.iter().find(|(k, _)| ct_eq(k.as_bytes(), door_token.as_bytes())) else {
+    let bindings = state.bindings.now();
+    let Some((_, bound)) = bindings.iter().find(|(k, _)| ct_eq(k.as_bytes(), door_token.as_bytes())) else {
         let stores_c = Arc::clone(&state.stores);
         let org_c = state.org.clone();
         let dn = state.name.clone();
@@ -3291,7 +3591,8 @@ async fn handle_mcp_door_default_compat(
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
 
-    let Some((_, bound)) = state.bindings.iter().find(|(_, b)| b.identity == "default") else {
+    let bindings = state.bindings.now();
+    let Some((_, bound)) = bindings.iter().find(|(_, b)| b.identity == "default") else {
         return (StatusCode::UNAUTHORIZED, "{\"error\":\"no default profile configured\"}\n").into_response();
     };
     handle_mcp_door_bound(Arc::clone(&state), bound, method, headers, body).await
@@ -3493,7 +3794,74 @@ async fn handle_mcp_door_bound(
         .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "response build error").into_response())
 }
 
-async fn start_mcp_door(spec: McpDoorSpec, org: String, stores: Arc<StoreDir>) -> Result<String> {
+impl McpDoorSpec {
+    /// Everything a reload may not change: the spec without who may use it and with which profile.
+    fn without_identities(&self) -> Self {
+        let mut fixed = self.clone();
+        for prof in &mut fixed.profiles {
+            prof.identities.clear();
+        }
+        fixed.profiles.sort_by(|a, b| a.name.cmp(&b.name));
+        fixed
+    }
+}
+
+/// Bind every identity of the spec and write its token and URL. `running` is what the door serves
+/// now (empty at start).
+fn bind_mcp_identities(spec: &McpDoorSpec, running: &[(String, BoundMcpIdentity)]) -> Result<McpBindings> {
+    let emit_dir = prepare_emit_dir(spec.emit_tokens_dir.as_deref())?;
+    let in_use = tokens_in_use(running);
+    let mut bindings: McpBindings = Vec::new();
+    for prof in &spec.profiles {
+        for id in &prof.identities {
+            let dtok = door_token(emit_dir.as_deref(), id, &in_use)?;
+            if let Some(dir) = &emit_dir {
+                let up = dir.join(format!("{id}.url"));
+                let tmp = up.with_extension("tmp");
+                fs::write(&tmp, format!("http://{}/d/{dtok}\n", spec.bind))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+                }
+                fs::rename(&tmp, &up)?;
+            }
+            bindings.push((
+                dtok,
+                BoundMcpIdentity {
+                    identity: id.clone(),
+                    profile: prof.name.clone(),
+                    allow_tools: prof.allow_tools.clone(),
+                    deny_tools: prof.deny_tools.clone(),
+                },
+            ));
+        }
+    }
+    Ok(bindings)
+}
+
+struct RunningMcpDoor {
+    spec: McpDoorSpec,
+    state: Arc<McpDoorState>,
+}
+
+impl RunningMcpDoor {
+    fn reload(&self, spec: &McpDoorSpec) -> Result<ListChange> {
+        if self.spec.without_identities() != spec.without_identities() {
+            return Err(needs_restart());
+        }
+        let running = self.state.bindings.now();
+        let next = bind_mcp_identities(spec, &running)?;
+        let change = ListChange::between(
+            &placement(&running, |b| b.profile.clone()),
+            &placement(&next, |b| b.profile.clone()),
+        );
+        self.state.bindings.set(next);
+        Ok(change)
+    }
+}
+
+async fn start_mcp_door(spec: McpDoorSpec, org: String, stores: Arc<StoreDir>) -> Result<RunningMcpDoor> {
     let bind_addr: SocketAddr = spec
         .bind
         .parse()
@@ -3530,47 +3898,7 @@ async fn start_mcp_door(spec: McpDoorSpec, org: String, stores: Arc<StoreDir>) -
         .or_else(|| oauth_val.as_ref().and_then(|o| o.server_url.clone()))
         .ok_or_else(|| anyhow!("mcp door {} missing upstream_url or oauth_file.server_url", spec.name))?;
 
-    let emit_dir = spec.emit_tokens_dir.as_deref().map(expand_home);
-    if let Some(dir) = &emit_dir {
-        fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-
-    let mut bindings: Vec<(String, BoundMcpIdentity)> = Vec::new();
-    for prof in &spec.profiles {
-        for id in &prof.identities {
-            let dtok = if let Some(dir) = &emit_dir {
-                let tp = dir.join(format!("{id}.token"));
-                let tok = load_or_create_stable_token(&tp)?;
-                let up = dir.join(format!("{id}.url"));
-                let tmp = up.with_extension("tmp");
-                fs::write(&tmp, format!("http://{}/d/{tok}\n", spec.bind))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-                }
-                fs::rename(&tmp, &up)?;
-                tok
-            } else {
-                random_door_token()?
-            };
-            bindings.push((
-                dtok,
-                BoundMcpIdentity {
-                    identity: id.clone(),
-                    profile: prof.name.clone(),
-                    allow_tools: prof.allow_tools.clone(),
-                    deny_tools: prof.deny_tools.clone(),
-                },
-            ));
-        }
-    }
-
+    let bindings = bind_mcp_identities(&spec, &[])?;
     let count = bindings.len();
     let door_name = spec.name.clone();
     let state = Arc::new(McpDoorState {
@@ -3581,21 +3909,19 @@ async fn start_mcp_door(spec: McpDoorSpec, org: String, stores: Arc<StoreDir>) -
         oauth_path,
         oauth: Mutex::new(oauth_val),
         static_bearer,
-        bindings,
+        bindings: Live::new(bindings),
     });
 
-    let has_default_binding = state.bindings.iter().any(|(_, b)| b.identity == "default");
     let mut router = axum::Router::new()
         .route("/d/:door_token", axum::routing::any(handle_mcp_door_request));
-    if has_default_binding {
-        if let Some(ref cpath) = spec.default_compat_path {
-            let p = cpath.trim();
-            if p.starts_with('/') && !p.starts_with("/d/") && p != "/d" {
-                router = router.route(p, axum::routing::any(handle_mcp_door_default_compat));
-            }
+    // Without a "default" identity this path answers 401; a reload may add or remove that identity.
+    if let Some(ref cpath) = spec.default_compat_path {
+        let p = cpath.trim();
+        if p.starts_with('/') && !p.starts_with("/d/") && p != "/d" {
+            router = router.route(p, axum::routing::any(handle_mcp_door_default_compat));
         }
     }
-    let router = router.with_state(state);
+    let router = router.with_state(Arc::clone(&state));
 
     let listener = TcpListener::bind(bind_addr).await?;
     eprintln!(
@@ -3605,38 +3931,93 @@ async fn start_mcp_door(spec: McpDoorSpec, org: String, stores: Arc<StoreDir>) -
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    Ok(spec.name)
+    Ok(RunningMcpDoor { spec, state })
 }
 
-/// Discover and launch all doors declared by the organization's locked `"doors"` command.
-pub async fn start_declared_doors(
+fn needs_restart() -> anyhow::Error {
+    anyhow!("more than its identities changed, that needs a restart")
+}
+
+/// The profiles each identity of a door has.
+type Placement = BTreeMap<String, BTreeSet<String>>;
+
+fn placement<B: Bound>(bindings: &[(String, B)], profile_of: impl Fn(&B) -> String) -> Placement {
+    let mut placed = Placement::new();
+    for (_, bound) in bindings {
+        placed
+            .entry(bound.identity().to_string())
+            .or_default()
+            .insert(profile_of(bound));
+    }
+    placed
+}
+
+/// What a reload did to the list of one door.
+#[derive(Debug, PartialEq)]
+struct ListChange {
+    now: usize,
+    added: usize,
+    removed: usize,
+    /// Identities that stay, with another profile than before: their rights changed.
+    moved: usize,
+}
+
+impl ListChange {
+    fn between(before: &Placement, after: &Placement) -> Self {
+        ListChange {
+            now: after.len(),
+            added: after.keys().filter(|id| !before.contains_key(*id)).count(),
+            removed: before.keys().filter(|id| !after.contains_key(*id)).count(),
+            moved: after
+                .iter()
+                .filter(|(id, profiles)| before.get(*id).is_some_and(|was| was != *profiles))
+                .count(),
+        }
+    }
+}
+
+/// One line per door and reload: names and counts, never a token.
+fn report_reload(kind: &str, name: &str, done: Result<ListChange>) {
+    match done {
+        Ok(c) => eprintln!(
+            "of-doors: reload: {kind}:{name} serves {} identities ({} added, {} removed, {} with another profile)",
+            c.now, c.added, c.removed, c.moved
+        ),
+        Err(e) => eprintln!("of-doors: reload: {kind}:{name} stays as it is: {e:#}"),
+    }
+}
+
+/// The one spec of this name.
+fn only_named<'a, S>(specs: &'a [S], name: &str, name_of: fn(&S) -> &str) -> Result<&'a S> {
+    let mut found = specs.iter().filter(|s| name_of(s) == name);
+    match (found.next(), found.next()) {
+        (Some(spec), None) => Ok(spec),
+        (None, _) => Err(anyhow!("it is no longer declared, closing it needs a restart")),
+        (Some(_), Some(_)) => Err(anyhow!("it is declared more than once, that needs a restart")),
+    }
+}
+
+/// Evaluate the organization's locked `"doors"` command. `None` when no package provides one.
+fn evaluate_door_manifest(
     project: &Path,
     org: &str,
     state_dir: &Path,
     lock: &Value,
-    stores: Arc<StoreDir>,
-) -> Vec<String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    grants: Value,
+) -> Result<Option<DoorManifest>> {
     let Ok((pkg, target)) = find_command(lock, "doors") else {
-        return Vec::new();
+        return Ok(None);
     };
     let Some((module, function)) = target.split_once(':') else {
-        eprintln!("of-doors: invalid doors command target {target:?}");
-        return Vec::new();
+        return Err(anyhow!("invalid doors command target {target:?}"));
     };
-    let files = match collect_verified_lib_sources(project, lock, &pkg, "lib") {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("of-doors: failed to load {pkg} lib sources: {e}");
-            return Vec::new();
-        }
-    };
+    let files = collect_verified_lib_sources(project, lock, &pkg, "lib")
+        .with_context(|| format!("failed to load {pkg} lib sources"))?;
     // Collect any locked config values declared by the doors package
     let cfg_val = lock
         .pointer(&format!("/{pkg}/configs"))
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let grants = load_active_grants(project).unwrap_or_else(|_| json!([]));
     let ctx_arg = json!({
         "org": org,
         "project": project.display().to_string(),
@@ -3644,7 +4025,7 @@ pub async fn start_declared_doors(
         "configs": cfg_val,
         "grants": grants,
     });
-    let manifest_val = match eval_call(
+    let manifest_val = eval_call(
         files,
         STATIC_INVOKE_LUA,
         "invoke",
@@ -3653,47 +4034,166 @@ pub async fn start_declared_doors(
             Value::String(function.to_string()),
             Value::Array(vec![ctx_arg]),
         ],
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("of-doors: evaluating {pkg}/{target} failed: {e}");
-            return Vec::new();
-        }
-    };
+    )
+    .with_context(|| format!("evaluating {pkg}/{target} failed"))?;
+    let manifest: DoorManifest =
+        serde_json::from_value(manifest_val).with_context(|| format!("invalid door manifest from {pkg}"))?;
+    Ok(Some(manifest))
+}
 
-    let manifest: DoorManifest = match serde_json::from_value(manifest_val) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("of-doors: invalid door manifest from {pkg}: {e}");
-            return Vec::new();
-        }
-    };
-
-    let mut active_doors = Vec::new();
-    for proxy in manifest.http_proxies {
-        match start_http_proxy(proxy, org.to_string(), Arc::clone(&stores)).await {
-            Ok(name) => active_doors.push(format!("http:{name}")),
-            Err(e) => eprintln!("of-doors: failed to start http proxy: {e}"),
-        }
-    }
-    for mcp in manifest.mcp_doors {
-        match start_mcp_door(mcp, org.to_string(), Arc::clone(&stores)).await {
-            Ok(name) => active_doors.push(format!("mcp:{name}")),
-            Err(e) => eprintln!("of-doors: failed to start mcp door: {e}"),
-        }
-    }
-    if !manifest.token_doors.is_empty() || !manifest.exec_doors.is_empty() {
-        let sock = manifest
-            .socket
+impl DoorManifest {
+    fn socket_path(&self, state_dir: &Path) -> PathBuf {
+        self.socket
             .as_deref()
             .map(expand_home)
-            .unwrap_or_else(|| state_dir.join("doors").join("doors.sock"));
-        match start_doors_socket(sock, manifest.token_doors, manifest.exec_doors, org.to_string(), Arc::clone(&stores)).await {
-            Ok(names) => active_doors.extend(names),
-            Err(e) => eprintln!("of-doors: failed to start doors socket: {e}"),
+            .unwrap_or_else(|| state_dir.join("doors").join("doors.sock"))
+    }
+}
+
+#[derive(Default)]
+struct RunningDoors {
+    proxies: Vec<RunningProxy>,
+    mcps: Vec<RunningMcpDoor>,
+    socket: Option<RunningSocket>,
+}
+
+/// The doors this process opened, and how to give them new lists of identities while they are open.
+pub struct DeclaredDoors {
+    project: PathBuf,
+    org: String,
+    state_dir: PathBuf,
+    /// Locked for a whole reload, so reloads run one after the other. Serving never takes it.
+    running: std::sync::Mutex<RunningDoors>,
+}
+
+impl DeclaredDoors {
+    /// Read `Benchfile.lock` again and reload from it. Blocks on files, Lua and credential helpers.
+    pub fn reload_from_disk(&self) -> Result<()> {
+        self.reload(&read_lock(&self.project)?)
+    }
+
+    /// Give every open door the identities `lock` declares for it, and nothing else: a door that
+    /// differs in anything else stays as it is, and no door is opened or closed. On an error
+    /// nothing changed.
+    pub fn reload(&self, lock: &Value) -> Result<()> {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        // At start unreadable grants count as none; here that would empty lists that are in use.
+        let grants = load_active_grants(&self.project).context("reading the active grants")?;
+        let manifest = evaluate_door_manifest(&self.project, &self.org, &self.state_dir, lock, grants)?
+            .ok_or_else(|| anyhow!("no locked package provides a doors command"))?;
+
+        for door in &running.proxies {
+            let name = &door.spec.name;
+            let done = only_named(&manifest.http_proxies, name, |s| s.name.as_str()).and_then(|s| door.reload(s));
+            report_reload("http", name, done);
+        }
+        for door in &running.mcps {
+            let name = &door.spec.name;
+            let done = only_named(&manifest.mcp_doors, name, |s| s.name.as_str()).and_then(|s| door.reload(s));
+            report_reload("mcp", name, done);
+        }
+        if let Some(socket) = &running.socket {
+            socket.reload(
+                &manifest.socket_path(&self.state_dir),
+                &manifest.token_doors,
+                &manifest.exec_doors,
+            );
+        }
+        for door in running.not_open(&manifest) {
+            eprintln!("of-doors: reload: {door} is declared but not open, opening it needs a restart");
+        }
+        Ok(())
+    }
+}
+
+impl RunningDoors {
+    /// The doors of the manifest that this process did not open at start.
+    fn not_open(&self, manifest: &DoorManifest) -> Vec<String> {
+        let mut open: HashSet<String> = HashSet::new();
+        open.extend(self.proxies.iter().map(|d| format!("http:{}", d.spec.name)));
+        open.extend(self.mcps.iter().map(|d| format!("mcp:{}", d.spec.name)));
+        if let Some(socket) = &self.socket {
+            open.extend(socket.doors.now().tokens.keys().map(|name| format!("token:{name}")));
+            open.extend(socket.exec_specs.iter().map(|s| format!("exec:{}", s.name)));
+        }
+        let mut declared: Vec<String> = Vec::new();
+        declared.extend(manifest.http_proxies.iter().map(|s| format!("http:{}", s.name)));
+        declared.extend(manifest.mcp_doors.iter().map(|s| format!("mcp:{}", s.name)));
+        declared.extend(manifest.token_doors.iter().map(|s| format!("token:{}", s.name)));
+        declared.extend(manifest.exec_doors.iter().map(|s| format!("exec:{}", s.name)));
+        declared.retain(|door| !open.contains(door));
+        declared
+    }
+}
+
+/// Reload the doors on every hangup signal, one reload after the other. Signals that arrive during
+/// a reload lead to one more.
+#[cfg(unix)]
+pub async fn reload_on_hangup(mut hangups: tokio::signal::unix::Signal, doors: Arc<DeclaredDoors>) {
+    while hangups.recv().await.is_some() {
+        let doors_c = Arc::clone(&doors);
+        match tokio::task::spawn_blocking(move || doors_c.reload_from_disk()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("of-doors: reload: nothing changed: {e:#}"),
+            Err(e) => eprintln!("of-doors: reload stopped: {e}"),
         }
     }
-    active_doors
+}
+
+/// Discover and launch all doors declared by the organization's locked `"doors"` command. Returns the
+/// names of the doors that opened and the handle that reloads their lists.
+pub async fn start_declared_doors(
+    project: &Path,
+    org: &str,
+    state_dir: &Path,
+    lock: &Value,
+    stores: Arc<StoreDir>,
+) -> (Vec<String>, Arc<DeclaredDoors>) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut active_doors = Vec::new();
+    let mut running = RunningDoors::default();
+    let grants = load_active_grants(project).unwrap_or_else(|_| json!([]));
+    match evaluate_door_manifest(project, org, state_dir, lock, grants) {
+        Ok(None) => {}
+        Err(e) => eprintln!("of-doors: {e:#}"),
+        Ok(Some(manifest)) => {
+            let sock = manifest.socket_path(state_dir);
+            for proxy in manifest.http_proxies {
+                match start_http_proxy(proxy, org.to_string(), Arc::clone(&stores)).await {
+                    Ok(door) => {
+                        active_doors.push(format!("http:{}", door.spec.name));
+                        running.proxies.push(door);
+                    }
+                    Err(e) => eprintln!("of-doors: failed to start http proxy: {e}"),
+                }
+            }
+            for mcp in manifest.mcp_doors {
+                match start_mcp_door(mcp, org.to_string(), Arc::clone(&stores)).await {
+                    Ok(door) => {
+                        active_doors.push(format!("mcp:{}", door.spec.name));
+                        running.mcps.push(door);
+                    }
+                    Err(e) => eprintln!("of-doors: failed to start mcp door: {e}"),
+                }
+            }
+            if !manifest.token_doors.is_empty() || !manifest.exec_doors.is_empty() {
+                match start_doors_socket(sock, manifest.token_doors, manifest.exec_doors, org.to_string(), stores).await {
+                    Ok((names, socket)) => {
+                        active_doors.extend(names);
+                        running.socket = Some(socket);
+                    }
+                    Err(e) => eprintln!("of-doors: failed to start doors socket: {e}"),
+                }
+            }
+        }
+    }
+    let doors = DeclaredDoors {
+        project: project.to_path_buf(),
+        org: org.to_string(),
+        state_dir: state_dir.to_path_buf(),
+        running: std::sync::Mutex::new(running),
+    };
+    (active_doors, Arc::new(doors))
 }
 
 #[cfg(test)]
@@ -4179,7 +4679,7 @@ mod tests {
         let rt = TokenDoorRuntime {
             spec,
             bindings: Vec::new(),
-            cache: Mutex::new(HashMap::new()),
+            cache: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let mint_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4251,7 +4751,7 @@ mod tests {
         let rt_restricted = TokenDoorRuntime {
             spec: restricted_spec,
             bindings: Vec::new(),
-            cache: Mutex::new(HashMap::new()),
+            cache: Arc::new(Mutex::new(HashMap::new())),
         };
         let err = get_or_mint_token_with(&rt_restricted, "acme_dev", |_, _| async move {
             Ok("never".to_string())
@@ -4416,7 +4916,7 @@ mod tests {
             oauth_path: None,
             oauth: Mutex::new(None),
             static_bearer: Some("real-upstream-secret".into()),
-            bindings: vec![],
+            bindings: Live::new(vec![]),
         });
 
         // Client attempts to spoof BOTH single and duplicate X-OF-Position / X-OF-Profile headers
@@ -4461,5 +4961,563 @@ mod tests {
         assert!(!head_only.contains("acme_auditor"));
         assert!(!head_only.contains("worker-admin"));
         assert!(head_only.contains("Authorization: Bearer real-upstream-secret"));
+    }
+
+    /// An organization whose one locked package hands out the door manifest written in its lock.
+    struct ReloadBed {
+        dir: PathBuf,
+    }
+
+    impl ReloadBed {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("of-rl-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let bed = ReloadBed { dir };
+            fs::create_dir_all(bed.plan_file().parent().unwrap()).unwrap();
+            fs::write(
+                bed.plan_file(),
+                "return { doors = function(ctx) return ctx.configs[\"config/doors.lua\"].values end }\n",
+            )
+            .unwrap();
+            bed
+        }
+
+        fn project(&self) -> PathBuf {
+            self.dir.join("org")
+        }
+
+        fn plan_file(&self) -> PathBuf {
+            self.project().join(".bench/packages/acme-doors/lib/plan.lua")
+        }
+
+        fn path(&self, rel: &str) -> String {
+            self.dir.join(rel).display().to_string()
+        }
+
+        fn write_manifest(&self, manifest: &Value) {
+            let lock = json!({
+                "lockfile": 1,
+                "packages": { "acme-doors": {
+                    "commands": { "doors": { "target": "lib.plan:doors" } },
+                    "files": { "lib/plan.lua": of_lua_core::file_digest(&self.plan_file()).unwrap() },
+                    "configs": { "config/doors.lua": { "values": manifest } },
+                }},
+            });
+            fs::write(self.project().join("Benchfile.lock"), lock.to_string()).unwrap();
+        }
+
+        async fn start(&self, manifest: &Value) -> (Vec<String>, Arc<DeclaredDoors>) {
+            self.write_manifest(manifest);
+            let state = self.dir.join("state");
+            let stores = Arc::new(StoreDir::new(&state).unwrap());
+            let lock = read_lock(&self.project()).unwrap();
+            start_declared_doors(&self.project(), "acme", &state, &lock, stores).await
+        }
+
+        fn token(&self, door: &str, identity: &str) -> String {
+            fs::read_to_string(self.dir.join(door).join(format!("{identity}.token")))
+                .unwrap()
+                .trim()
+                .to_string()
+        }
+    }
+
+    impl Drop for ReloadBed {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn soon<F: std::future::Future>(step: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(20), step).await.expect("timed out")
+    }
+
+    /// Read until `end` was seen or the peer closed.
+    async fn read_until<S: AsyncRead + Unpin>(stream: &mut S, end: &str) -> String {
+        let mut got = Vec::new();
+        while !got.ends_with(end.as_bytes()) {
+            match stream.read_u8().await {
+                Ok(b) => got.push(b),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&got).to_string()
+    }
+
+    async fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+    }
+
+    /// A TLS upstream that accepts every upgrade and then echoes. Returns its port; its certificate
+    /// is written to `up.crt`.
+    async fn start_echo_upstream(bed: &ReloadBed) -> u16 {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        fs::write(
+            bed.path("tls.cnf"),
+            "[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=v3\n[dn]\nCN=upstream.example.test\n\
+             [v3]\nbasicConstraints=critical,CA:FALSE\nsubjectAltName=IP:127.0.0.1\n",
+        )
+        .unwrap();
+        let made = Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2"])
+            .args(["-config", &bed.path("tls.cnf"), "-keyout", &bed.path("up.key"), "-out", &bed.path("up.crt")])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let certs: Vec<_> = rustls_pemfile::certs(&mut Cursor::new(fs::read(bed.path("up.crt")).unwrap()))
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let key = rustls_pemfile::private_key(&mut Cursor::new(fs::read(bed.path("up.key")).unwrap()))
+            .unwrap()
+            .unwrap();
+        let cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                    read_until(&mut tls, "\r\n\r\n").await;
+                    let head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n";
+                    if tls.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = tls.read(&mut buf).await {
+                        if n == 0 || tls.write_all(&buf[..n]).await.is_err() || tls.flush().await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn proxy_manifest(bed: &ReloadBed, upstream_port: u16, identities: &[&str]) -> Value {
+        json!({ "http_proxies": [{
+            "name": "api",
+            "bind": format!("unix:{}", bed.path("api.sock")),
+            "upstream_host": "127.0.0.1",
+            "upstream_port": upstream_port,
+            "emit_client_configs_dir": bed.path("api"),
+            "profiles": [{
+                "name": "ro",
+                "ca_pem_path": bed.path("up.crt"),
+                "bearer_token_path": bed.path("up.cred"),
+                "identities": identities,
+            }],
+        }]})
+    }
+
+    /// Open a connection through the proxy; returns it with the status line it was answered.
+    async fn open_proxy(bed: &ReloadBed, token: &str) -> (tokio::net::UnixStream, String) {
+        let mut conn = tokio::net::UnixStream::connect(bed.path("api.sock")).await.unwrap();
+        let req = format!("GET /d/{token}/echo HTTP/1.1\r\nHost: door\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n");
+        conn.write_all(req.as_bytes()).await.unwrap();
+        let head = soon(read_until(&mut conn, "\r\n\r\n")).await;
+        (conn, head.lines().next().unwrap_or("").to_string())
+    }
+
+    async fn assert_echoes(conn: &mut tokio::net::UnixStream, line: &str) {
+        conn.write_all(line.as_bytes()).await.unwrap();
+        assert_eq!(soon(read_until(conn, "\n")).await, line);
+    }
+
+    #[tokio::test]
+    async fn reload_changes_who_may_use_a_proxy_and_keeps_open_connections() {
+        let bed = ReloadBed::new("proxy");
+        let port = start_echo_upstream(&bed).await;
+        fs::write(bed.path("up.cred"), "upstream-secret\n").unwrap();
+        let (names, doors) = bed.start(&proxy_manifest(&bed, port, &["acme_writer"])).await;
+        assert_eq!(names, vec!["http:api"]);
+
+        let writer = bed.token("api", "acme_writer");
+        let (mut open, status) = open_proxy(&bed, &writer).await;
+        assert!(status.contains(" 101 "), "{status}");
+        assert_echoes(&mut open, "before\n").await;
+
+        // Added: gets in; the open connection and the token of the other one stay
+        bed.write_manifest(&proxy_manifest(&bed, port, &["acme_writer", "acme_reader"]));
+        doors.reload_from_disk().unwrap();
+        let reader = bed.token("api", "acme_reader");
+        assert!(open_proxy(&bed, &reader).await.1.contains(" 101 "));
+        assert_eq!(bed.token("api", "acme_writer"), writer);
+        assert!(open_proxy(&bed, &writer).await.1.contains(" 101 "));
+        assert_echoes(&mut open, "after adding\n").await;
+
+        // Removed: refused, also on a connection that was opened before and sends its request after
+        let mut early = tokio::net::UnixStream::connect(bed.path("api.sock")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        bed.write_manifest(&proxy_manifest(&bed, port, &["acme_reader"]));
+        doors.reload_from_disk().unwrap();
+        assert!(open_proxy(&bed, &writer).await.1.contains(" 401 "));
+        early
+            .write_all(format!("GET /d/{writer}/echo HTTP/1.1\r\nHost: door\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        assert!(soon(read_until(&mut early, "\r\n\r\n")).await.contains(" 401 "));
+        assert!(open_proxy(&bed, &reader).await.1.contains(" 101 "));
+        assert_echoes(&mut open, "after removing\n").await;
+    }
+
+    #[tokio::test]
+    async fn reload_leaves_a_proxy_alone_when_more_than_its_lists_changed() {
+        let bed = ReloadBed::new("proxy-fixed");
+        let port = start_echo_upstream(&bed).await;
+        fs::write(bed.path("up.cred"), "upstream-secret\n").unwrap();
+        let (_, doors) = bed.start(&proxy_manifest(&bed, port, &["acme_writer"])).await;
+        let writer = bed.token("api", "acme_writer");
+
+        let wanted = proxy_manifest(&bed, port, &["acme_reader"]);
+        for (field, value) in [
+            ("bind", json!(format!("unix:{}", bed.path("other.sock")))),
+            ("upstream_port", json!(1)),
+            ("allowed_methods", json!(["POST"])),
+        ] {
+            let mut changed = wanted.clone();
+            changed["http_proxies"][0][field] = value;
+            bed.write_manifest(&changed);
+            doors.reload_from_disk().unwrap();
+            assert!(open_proxy(&bed, &writer).await.1.contains(" 101 "), "{field}");
+            assert!(!Path::new(&bed.path("api/acme_reader.token")).exists(), "{field}");
+        }
+        assert!(!Path::new(&bed.path("other.sock")).exists());
+
+        // The CA file has the same path but another content
+        let ca = fs::read_to_string(bed.path("up.crt")).unwrap();
+        fs::write(bed.path("up.crt"), format!("{ca}{ca}")).unwrap();
+        bed.write_manifest(&wanted);
+        doors.reload_from_disk().unwrap();
+        assert!(open_proxy(&bed, &writer).await.1.contains(" 101 "));
+        fs::write(bed.path("up.crt"), ca).unwrap();
+
+        // A new door is not opened and one that is gone is not closed
+        let mut renamed = wanted.clone();
+        renamed["http_proxies"][0]["name"] = json!("api2");
+        renamed["http_proxies"][0]["bind"] = json!(format!("unix:{}", bed.path("other.sock")));
+        bed.write_manifest(&renamed);
+        doors.reload_from_disk().unwrap();
+        assert!(!Path::new(&bed.path("other.sock")).exists());
+        assert!(open_proxy(&bed, &writer).await.1.contains(" 101 "));
+
+        // Only the lists differ again
+        bed.write_manifest(&wanted);
+        doors.reload_from_disk().unwrap();
+        assert!(open_proxy(&bed, &writer).await.1.contains(" 401 "));
+        assert!(open_proxy(&bed, &bed.token("api", "acme_reader")).await.1.contains(" 101 "));
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_the_identities_of_a_profile_whose_credential_fails() {
+        let bed = ReloadBed::new("proxy-cred");
+        let port = start_echo_upstream(&bed).await;
+        fs::write(bed.path("up.cred"), "upstream-secret\n").unwrap();
+        let (_, doors) = bed
+            .start(&proxy_manifest(&bed, port, &["acme_writer", "acme_auditor"]))
+            .await;
+        let writer = bed.token("api", "acme_writer");
+        let auditor = bed.token("api", "acme_auditor");
+
+        fs::remove_file(bed.path("up.cred")).unwrap();
+        bed.write_manifest(&proxy_manifest(&bed, port, &["acme_writer", "acme_reader"]));
+        doors.reload_from_disk().unwrap();
+        assert!(open_proxy(&bed, &writer).await.1.contains(" 101 "));
+        assert!(open_proxy(&bed, &auditor).await.1.contains(" 401 "));
+        assert!(!Path::new(&bed.path("api/acme_reader.token")).exists());
+
+        fs::write(bed.path("up.cred"), "upstream-secret\n").unwrap();
+        doors.reload_from_disk().unwrap();
+        assert!(open_proxy(&bed, &writer).await.1.contains(" 101 "));
+        assert!(open_proxy(&bed, &bed.token("api", "acme_reader")).await.1.contains(" 101 "));
+    }
+
+    /// An event-stream upstream: one event at once, the second when `go` turns true.
+    async fn start_event_upstream(go: tokio::sync::watch::Receiver<bool>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut go = go.clone();
+                tokio::spawn(async move {
+                    read_until(&mut tcp, "\r\n\r\n").await;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    let _ = tcp.write_all(format!("{head}data: first\n\n").as_bytes()).await;
+                    let _ = go.wait_for(|on| *on).await;
+                    let _ = tcp.write_all(b"data: second\n\n").await;
+                });
+            }
+        });
+        port
+    }
+
+    async fn open_mcp(port: u16, path: &str) -> (TcpStream, String) {
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        conn.write_all(format!("GET {path} HTTP/1.1\r\nHost: door\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let head = soon(read_until(&mut conn, "\r\n\r\n")).await;
+        (conn, head.lines().next().unwrap_or("").to_string())
+    }
+
+    #[tokio::test]
+    async fn reload_changes_who_may_use_an_mcp_door_and_keeps_open_streams() {
+        let bed = ReloadBed::new("mcp");
+        let (go, go_rx) = tokio::sync::watch::channel(false);
+        let upstream = start_event_upstream(go_rx).await;
+        let port = free_port().await;
+        let manifest = |bind_port: u16, identities: &[&str]| {
+            json!({ "mcp_doors": [{
+                "name": "notes",
+                "bind": format!("127.0.0.1:{bind_port}"),
+                "upstream_url": format!("http://127.0.0.1:{upstream}/mcp"),
+                "emit_tokens_dir": bed.path("notes"),
+                "default_compat_path": "/mcp",
+                "profiles": [{ "name": "ro", "identities": identities }],
+            }]})
+        };
+        let (names, doors) = bed.start(&manifest(port, &["acme_writer"])).await;
+        assert_eq!(names, vec!["mcp:notes"]);
+        let writer = bed.token("notes", "acme_writer");
+        let (mut open, status) = open_mcp(port, &format!("/d/{writer}")).await;
+        assert!(status.contains(" 200 "), "{status}");
+        assert!(soon(read_until(&mut open, "data: first\n\n")).await.ends_with("data: first\n\n"));
+        assert!(open_mcp(port, "/mcp").await.1.contains(" 401 "));
+
+        // Another bind address: the door stays as it is
+        bed.write_manifest(&manifest(free_port().await, &["acme_reader"]));
+        doors.reload_from_disk().unwrap();
+        assert!(open_mcp(port, &format!("/d/{writer}")).await.1.contains(" 200 "));
+        assert!(!Path::new(&bed.path("notes/acme_reader.token")).exists());
+
+        bed.write_manifest(&manifest(port, &["acme_writer", "acme_reader", "default"]));
+        doors.reload_from_disk().unwrap();
+        let reader = bed.token("notes", "acme_reader");
+        assert!(open_mcp(port, &format!("/d/{reader}")).await.1.contains(" 200 "));
+        assert!(open_mcp(port, "/mcp").await.1.contains(" 200 "));
+        assert_eq!(bed.token("notes", "acme_writer"), writer);
+        let url = fs::read_to_string(bed.path("notes/acme_reader.url")).unwrap();
+        assert_eq!(url.trim(), format!("http://127.0.0.1:{port}/d/{reader}"));
+
+        bed.write_manifest(&manifest(port, &["acme_reader"]));
+        doors.reload_from_disk().unwrap();
+        assert!(open_mcp(port, &format!("/d/{writer}")).await.1.contains(" 401 "));
+        assert!(open_mcp(port, "/mcp").await.1.contains(" 401 "));
+
+        // The stream opened before all of this still delivers
+        go.send(true).unwrap();
+        assert!(soon(read_until(&mut open, "data: second\n\n")).await.ends_with("data: second\n\n"));
+    }
+
+    fn socket_manifest(bed: &ReloadBed, identities: &[&str]) -> Value {
+        let mut token_door = json!({
+            "name": "vcs",
+            "kind": "jwt_exchange_rs256",
+            "issuer": "1001",
+            "pem_path": "/dev/null",
+            "exchange_host": "api.vcs.example.test",
+            "exchange_path": "/tokens",
+            "emit_tokens_dir": bed.path("vcs"),
+        });
+        let mut exec_profile = json!({
+            "name": "hosts-ro",
+            "identity_file": bed.path("exec.id"),
+            "known_hosts_file": bed.path("known_hosts"),
+            "default_user": "hosts-ro",
+            "hosts": { "node-a": "192.0.2.10" },
+        });
+        if !identities.is_empty() {
+            token_door["identities"] = json!(identities);
+            exec_profile["identities"] = json!(identities);
+        }
+        json!({
+            "socket": bed.path("doors.sock"),
+            "token_doors": [token_door],
+            "exec_doors": [{ "name": "hosts", "emit_tokens_dir": bed.path("hosts"), "profiles": [exec_profile] }],
+        })
+    }
+
+    async fn ask_socket(bed: &ReloadBed, req: Value) -> Value {
+        let mut conn = tokio::net::UnixStream::connect(bed.path("doors.sock")).await.unwrap();
+        conn.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        serde_json::from_str(&soon(read_until(&mut conn, "\n")).await).unwrap()
+    }
+
+    async fn token_answer(bed: &ReloadBed, door_token: &str) -> Value {
+        ask_socket(bed, json!({ "action": "token", "door": "vcs", "door_token": door_token })).await
+    }
+
+    /// Asks for a host that is not on the list, so a caller the door knows is told that and no more.
+    async fn exec_answer(bed: &ReloadBed, door_token: &str) -> String {
+        let req = json!({ "action": "exec", "door": "hosts", "door_token": door_token, "target": "node-z", "command": "true" });
+        ask_socket(bed, req).await["error"].as_str().unwrap_or("").to_string()
+    }
+
+    /// Put an upstream token into the token door's cache, so that no test asks an issuer.
+    async fn seed_token_cache(doors: &DeclaredDoors) {
+        let rt = {
+            let running = doors.running.lock().unwrap();
+            let open = running.socket.as_ref().unwrap().doors.now();
+            Arc::clone(&open.tokens["vcs"])
+        };
+        rt.cache.lock().await.insert(
+            ("vcs".to_string(), "default".to_string()),
+            CachedToken {
+                token: "short-lived".to_string(),
+                expires_at: Instant::now() + Duration::from_secs(3000),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_changes_who_may_use_token_and_exec_doors() {
+        const KNOWN: &str = "target host not in profile allowlist";
+        let bed = ReloadBed::new("socket");
+        fs::write(bed.path("exec.id"), "placeholder\n").unwrap();
+        let (names, doors) = bed.start(&socket_manifest(&bed, &["acme_writer"])).await;
+        assert_eq!(names, vec!["token:vcs", "exec:hosts"]);
+        seed_token_cache(&doors).await;
+        let (vcs_writer, hosts_writer) = (bed.token("vcs", "acme_writer"), bed.token("hosts", "acme_writer"));
+        assert_eq!(token_answer(&bed, &vcs_writer).await["token"], "short-lived");
+        assert_eq!(exec_answer(&bed, &hosts_writer).await, KNOWN);
+
+        bed.write_manifest(&socket_manifest(&bed, &["acme_writer", "acme_reader"]));
+        doors.reload_from_disk().unwrap();
+        let (vcs_reader, hosts_reader) = (bed.token("vcs", "acme_reader"), bed.token("hosts", "acme_reader"));
+        let answer = token_answer(&bed, &vcs_reader).await;
+        assert_eq!((&answer["actor"], &answer["token"]), (&json!("acme_reader"), &json!("short-lived")));
+        assert_eq!(exec_answer(&bed, &hosts_reader).await, KNOWN);
+        assert_eq!(bed.token("vcs", "acme_writer"), vcs_writer);
+        assert_eq!(bed.token("hosts", "acme_writer"), hosts_writer);
+
+        bed.write_manifest(&socket_manifest(&bed, &["acme_reader"]));
+        doors.reload_from_disk().unwrap();
+        assert_eq!(token_answer(&bed, &vcs_writer).await["status"], 401);
+        assert_eq!(exec_answer(&bed, &hosts_writer).await, "invalid exec door token");
+        assert_eq!(token_answer(&bed, &vcs_reader).await["ok"], true);
+
+        // Another host list is more than who may use the door
+        let mut changed = socket_manifest(&bed, &["acme_writer"]);
+        changed["exec_doors"][0]["profiles"][0]["hosts"]["node-z"] = json!("192.0.2.11");
+        changed["token_doors"][0]["exchange_path"] = json!("/other");
+        bed.write_manifest(&changed);
+        doors.reload_from_disk().unwrap();
+        assert_eq!(token_answer(&bed, &vcs_writer).await["status"], 401);
+        assert_eq!(exec_answer(&bed, &hosts_reader).await, KNOWN);
+    }
+
+    #[tokio::test]
+    async fn reload_with_empty_lists_lets_nobody_in() {
+        let bed = ReloadBed::new("empty");
+        fs::write(bed.path("exec.id"), "placeholder\n").unwrap();
+        let (_, doors) = bed.start(&socket_manifest(&bed, &["acme_writer"])).await;
+        seed_token_cache(&doors).await;
+        let (vcs, hosts) = (bed.token("vcs", "acme_writer"), bed.token("hosts", "acme_writer"));
+
+        bed.write_manifest(&socket_manifest(&bed, &[]));
+        for _ in 0..2 {
+            doors.reload_from_disk().unwrap();
+            assert_eq!(token_answer(&bed, &vcs).await["status"], 401);
+            assert_eq!(exec_answer(&bed, &hosts).await, "unknown exec door \"hosts\"");
+            // A token door without a list means "everybody" at start; a reload must not open it
+            assert!(!Path::new(&bed.path("vcs/default.token")).exists());
+        }
+
+        bed.write_manifest(&socket_manifest(&bed, &["acme_writer"]));
+        doors.reload_from_disk().unwrap();
+        assert_eq!(token_answer(&bed, &vcs).await["ok"], true);
+        assert_eq!(exec_answer(&bed, &hosts).await, "target host not in profile allowlist");
+    }
+
+    #[test]
+    fn a_reload_reports_an_identity_that_got_another_profile() {
+        let door = |list: Value| -> TokenDoorRuntime {
+            let spec: TokenDoorSpec = serde_json::from_value(json!({
+                "name": "vcs", "kind": "app", "issuer": "1", "pem_path": "/unused.pem",
+                "exchange_host": "127.0.0.1", "exchange_path": "/", "profiles": list,
+            }))
+            .unwrap();
+            bind_token_door(&spec, None).unwrap()
+        };
+        let before = door(json!({ "read": { "positions": ["a", "b", "c"] }, "write": { "positions": ["d"] } }));
+        let after = door(json!({ "read": { "positions": ["a", "e"] }, "write": { "positions": ["d", "b"] } }));
+        assert_eq!(
+            ListChange::between(&before.placement(), &after.placement()),
+            ListChange { now: 4, added: 1, removed: 1, moved: 1 }
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_from_a_broken_lock_changes_nothing() {
+        let bed = ReloadBed::new("broken");
+        fs::write(bed.path("exec.id"), "placeholder\n").unwrap();
+        let (_, doors) = bed.start(&socket_manifest(&bed, &["acme_writer"])).await;
+        seed_token_cache(&doors).await;
+        let writer = bed.token("vcs", "acme_writer");
+        let lock_file = bed.project().join("Benchfile.lock");
+
+        // Not JSON, no lock at all, a manifest of the wrong shape, no doors command
+        fs::write(&lock_file, "{ \"lockfile\": 1, ").unwrap();
+        assert!(doors.reload_from_disk().is_err());
+        fs::remove_file(&lock_file).unwrap();
+        assert!(doors.reload_from_disk().is_err());
+        bed.write_manifest(&json!({ "token_doors": "none" }));
+        assert!(doors.reload_from_disk().is_err());
+        fs::write(&lock_file, "{ \"lockfile\": 1, \"packages\": {} }").unwrap();
+        assert!(doors.reload_from_disk().is_err());
+
+        // Grants that cannot be read must not count as none
+        bed.write_manifest(&socket_manifest(&bed, &["acme_reader"]));
+        fs::create_dir_all(bed.project().join("registry")).unwrap();
+        fs::write(bed.project().join("registry/grants.yaml"), "grants: [").unwrap();
+        assert!(doors.reload_from_disk().is_err());
+        fs::remove_file(bed.project().join("registry/grants.yaml")).unwrap();
+
+        // A package file that does not match the lock
+        let plan = fs::read_to_string(bed.plan_file()).unwrap();
+        fs::write(bed.plan_file(), format!("{plan}-- edited\n")).unwrap();
+        assert!(doors.reload_from_disk().is_err());
+
+        assert_eq!(token_answer(&bed, &writer).await["ok"], true);
+        assert!(!Path::new(&bed.path("vcs/acme_reader.token")).exists());
+
+        fs::write(bed.plan_file(), plan).unwrap();
+        doors.reload_from_disk().unwrap();
+        assert_eq!(token_answer(&bed, &writer).await["status"], 401);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hangup_signal_reloads_the_doors() {
+        use tokio::signal::unix::{signal, SignalKind};
+        let bed = ReloadBed::new("hangup");
+        fs::write(bed.path("exec.id"), "placeholder\n").unwrap();
+        let hangups = signal(SignalKind::hangup()).unwrap();
+        let (_, doors) = bed.start(&socket_manifest(&bed, &["acme_writer"])).await;
+        seed_token_cache(&doors).await;
+        tokio::spawn(reload_on_hangup(hangups, doors));
+
+        for identity in ["acme_reader", "acme_auditor"] {
+            bed.write_manifest(&socket_manifest(&bed, &["acme_writer", identity]));
+            let sent = Command::new("kill")
+                .args(["-HUP", &std::process::id().to_string()])
+                .status()
+                .unwrap();
+            assert!(sent.success());
+            soon(async {
+                let token_file = bed.dir.join("vcs").join(format!("{identity}.token"));
+                while !token_file.exists() || token_answer(&bed, &bed.token("vcs", identity)).await["ok"] != true {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+        }
     }
 }
