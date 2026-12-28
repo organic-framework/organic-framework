@@ -18,6 +18,7 @@ Every notable change to Organic Framework, newest first. The format follows [Kee
 
 ### Fixed
 
+- **A token door whose list of positions is empty lets nobody in.** It used to serve everybody (`default`), so a door opened to all when the last grant behind its list ran out. The same holds for a default profile, and for `require_grant` without a list. A door that declares no list still serves everybody. Update the host (`of-rs`) before the package `of-access`: an older host refuses the doors of a manifest with an empty list.
 - `of inbox` lists the messages that need an answer before the `--fyi` ones, and its first line says how many it leaves out. It shows at most 100, oldest first, so a long tail of old FYI messages hid everything new.
 - `of inbox --from <position>` no longer opens the inbox of another position from an agent's session; it is refused like `of send --from`.
 

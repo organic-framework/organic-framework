@@ -17,6 +17,8 @@ In OF v2, external credentials never enter agent sandboxes or harness config fil
   - CLI wrapper: `of-rs door env <name> GH_TOKEN --deny-subcmd "auth token" -- /usr/bin/gh "$@"`
 - **Audit event:** `of.door_token_mint`.
 
+**Who is let in:** a door, or its default profile, that declares no `positions` serves everybody. A declared list that is empty lets nobody in, also when it became empty because the grants of its positions ran out. A `require_grant` without a list lets nobody in: name the positions.
+
 ### 3. `ssh_door` / `exec_door` (Scoped Remote Execution & Streaming SSH Transport)
 - **Use for:** Allowlisted remote commands, piped binary streams (`tar | ssh`, `gzip`), `rsync`, `scp -O`, and Ansible playbooks over SSH with pinned `known_hosts`, `SSH_AUTH_SOCK=""`, and `OF_AUTOMATION=1`.
 - **Privilege separation:** Declare separate doors for separate privilege levels — for example `ssh` (read-only fleet diagnostics) vs `ssh-gw` (gateway write) vs `ssh-ops` (service host write). Supports per-host `user@ip` entries in `hosts`.
@@ -55,7 +57,7 @@ The process reads `Benchfile.lock` and the active grants again, evaluates the sa
 **When something is wrong, the old lists stay:**
 - the lock cannot be read, a package does not match it, a grant fails its check or the manifest is invalid: nothing changes, and one line says so;
 - a profile's credential cannot be loaded: that profile keeps the identities it had, except those the manifest no longer names, and takes no new ones;
-- a token door's list runs empty: nobody is let in. At the next start a token door without a list serves everybody (`default`), as before; name at least one position, or remove the door.
+- a token door's list runs empty: nobody is let in, now and at the next start. If the list is taken out of the door altogether, the reload lets nobody in either, but the next start opens the door to everybody.
 
 **A removed identity** is refused on every new connection and every new request. What it already has goes on until it ends: an open HTTP proxy connection, a running event stream or remote command, and a short-lived token that a token door handed out, until that token expires. Restart the process, and revoke the token at its issuer, when access must end at once.
 
