@@ -1704,7 +1704,10 @@ impl RunningProxy {
         }
         let running = self.bindings.now();
         let next = bind_proxy_identities(spec, &loaded, &running)?;
-        let change = ListChange::between(&running, &next);
+        let change = ListChange::between(
+            &placement(&running, |b| b.profile.clone()),
+            &placement(&next, |b| b.profile.clone()),
+        );
         self.bindings.set(next);
         Ok(change)
     }
@@ -2538,6 +2541,14 @@ fn token_door_identities(spec: &TokenDoorSpec) -> Vec<String> {
     }
 }
 
+impl TokenDoorRuntime {
+    fn placement(&self) -> Placement {
+        placement(&self.bindings, |id| {
+            resolve_token_profile(&self.spec, id).map(|p| p.name).unwrap_or_default()
+        })
+    }
+}
+
 impl TokenDoorSpec {
     /// Everything a reload may not change: the spec without who may use it and with which profile.
     fn without_identities(&self) -> Self {
@@ -2658,7 +2669,7 @@ impl RunningSocket {
                     return Err(needs_restart());
                 }
                 let bound = bind_token_door(spec, Some(rt.as_ref()))?;
-                let change = ListChange::between(&rt.bindings, &bound.bindings);
+                let change = ListChange::between(&rt.placement(), &bound.placement());
                 next.tokens.insert(name.clone(), Arc::new(bound));
                 Ok(change)
             });
@@ -2672,7 +2683,10 @@ impl RunningSocket {
                 }
                 let before = running.execs.get(&was.name).cloned().unwrap_or_default();
                 let bound = bind_exec_identities(spec, &before)?;
-                let change = ListChange::between(&before, &bound);
+                let change = ListChange::between(
+                    &placement(&before, |b| b.profile.name.clone()),
+                    &placement(&bound, |b| b.profile.name.clone()),
+                );
                 if bound.is_empty() {
                     next.execs.remove(&was.name);
                 } else {
@@ -3838,7 +3852,10 @@ impl RunningMcpDoor {
         }
         let running = self.state.bindings.now();
         let next = bind_mcp_identities(spec, &running)?;
-        let change = ListChange::between(&running, &next);
+        let change = ListChange::between(
+            &placement(&running, |b| b.profile.clone()),
+            &placement(&next, |b| b.profile.clone()),
+        );
         self.state.bindings.set(next);
         Ok(change)
     }
@@ -3921,21 +3938,40 @@ fn needs_restart() -> anyhow::Error {
     anyhow!("more than its identities changed, that needs a restart")
 }
 
+/// The profiles each identity of a door has.
+type Placement = BTreeMap<String, BTreeSet<String>>;
+
+fn placement<B: Bound>(bindings: &[(String, B)], profile_of: impl Fn(&B) -> String) -> Placement {
+    let mut placed = Placement::new();
+    for (_, bound) in bindings {
+        placed
+            .entry(bound.identity().to_string())
+            .or_default()
+            .insert(profile_of(bound));
+    }
+    placed
+}
+
 /// What a reload did to the list of one door.
+#[derive(Debug, PartialEq)]
 struct ListChange {
     now: usize,
     added: usize,
     removed: usize,
+    /// Identities that stay, with another profile than before: their rights changed.
+    moved: usize,
 }
 
 impl ListChange {
-    fn between<B: Bound>(before: &[(String, B)], after: &[(String, B)]) -> Self {
-        let was: HashSet<&str> = before.iter().map(|(_, b)| b.identity()).collect();
-        let is: HashSet<&str> = after.iter().map(|(_, b)| b.identity()).collect();
+    fn between(before: &Placement, after: &Placement) -> Self {
         ListChange {
-            now: is.len(),
-            added: is.difference(&was).count(),
-            removed: was.difference(&is).count(),
+            now: after.len(),
+            added: after.keys().filter(|id| !before.contains_key(*id)).count(),
+            removed: before.keys().filter(|id| !after.contains_key(*id)).count(),
+            moved: after
+                .iter()
+                .filter(|(id, profiles)| before.get(*id).is_some_and(|was| was != *profiles))
+                .count(),
         }
     }
 }
@@ -3944,8 +3980,8 @@ impl ListChange {
 fn report_reload(kind: &str, name: &str, done: Result<ListChange>) {
     match done {
         Ok(c) => eprintln!(
-            "of-doors: reload: {kind}:{name} serves {} identities ({} added, {} removed)",
-            c.now, c.added, c.removed
+            "of-doors: reload: {kind}:{name} serves {} identities ({} added, {} removed, {} with another profile)",
+            c.now, c.added, c.removed, c.moved
         ),
         Err(e) => eprintln!("of-doors: reload: {kind}:{name} stays as it is: {e:#}"),
     }
@@ -5398,6 +5434,24 @@ mod tests {
         doors.reload_from_disk().unwrap();
         assert_eq!(token_answer(&bed, &vcs).await["ok"], true);
         assert_eq!(exec_answer(&bed, &hosts).await, "target host not in profile allowlist");
+    }
+
+    #[test]
+    fn a_reload_reports_an_identity_that_got_another_profile() {
+        let door = |list: Value| -> TokenDoorRuntime {
+            let spec: TokenDoorSpec = serde_json::from_value(json!({
+                "name": "vcs", "kind": "github_app", "issuer": "1", "pem_path": "/unused.pem",
+                "exchange_host": "127.0.0.1", "exchange_path": "/", "profiles": list,
+            }))
+            .unwrap();
+            bind_token_door(&spec, None).unwrap()
+        };
+        let before = door(json!({ "read": { "positions": ["a", "b", "c"] }, "write": { "positions": ["d"] } }));
+        let after = door(json!({ "read": { "positions": ["a", "e"] }, "write": { "positions": ["d", "b"] } }));
+        assert_eq!(
+            ListChange::between(&before.placement(), &after.placement()),
+            ListChange { now: 4, added: 1, removed: 1, moved: 1 }
+        );
     }
 
     #[tokio::test]

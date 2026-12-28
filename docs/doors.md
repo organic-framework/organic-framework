@@ -43,7 +43,7 @@ systemctl --user reload of-supervisor.service
 systemctl --user kill -s HUP --kill-whom=main of-supervisor.service
 ```
 
-The process reads `Benchfile.lock` and the active grants again, evaluates the same verified package as at start, and gives each open door its new lists. The log has one line per door: its name, how many identities it serves, how many were added and removed.
+The process reads `Benchfile.lock` and the active grants again, evaluates the same verified package as at start, and gives each open door its new lists. The log has one line per door: its name, how many identities it serves, and how many were added, removed or given another profile.
 
 **What a reload changes:** which identities each open door has, and which of the door's profiles each of them gets. A new identity gets its token and client files; the token of an identity that has one stays the same. HTTP proxies read their profiles' credentials again.
 
