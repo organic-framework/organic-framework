@@ -18,6 +18,7 @@ Every notable change to Organic Framework, newest first. The format follows [Kee
 
 ### Fixed
 
+- `serde_json` 1.0.157, for RUSTSEC-2026-0649, -0650 and -0659, and replacements for four versions withdrawn from crates.io. The compiler is fixed in `of-host-rs/rust-toolchain.toml`, so a release no longer takes whatever `stable` is that day.
 - `of inbox` lists the messages that need an answer before the `--fyi` ones, and its first line says how many it leaves out. It shows at most 100, oldest first, so a long tail of old FYI messages hid everything new.
 - `of inbox --from <position>` no longer opens the inbox of another position from an agent's session; it is refused like `of send --from`.
 
